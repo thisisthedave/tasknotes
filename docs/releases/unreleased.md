@@ -31,12 +31,3 @@ When a change has user-facing documentation, include a canonical tasknotes.dev l
 ```
 
 -->
-
-## Fixed
-
-- (#2812) In embedded Task Lists, Auto layout puts wrapped properties below the title so dates and other properties leave room for the task name. Thanks to @alentangzy-jpg for reporting.
-- (#2814) Fixed Kanban columns snapping back to a task when scrolling after an inline edit or modal save. Thanks to @Ender367 for reporting.
-
-## Changed
-
-- Integrated TaskNotes 5.2.0 and its subsequent fixes into the keyboard and project management fork. The fork retains configurable task shortcuts, keyboard selection, and project editing. See [Task List](https://tasknotes.dev/views/task-list/#task-actions).
