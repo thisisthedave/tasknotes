@@ -1,5 +1,9 @@
 # TaskNotes - Agent Development Guide
 
+## Shared Obsidian development skill
+
+Always load and follow the global `$obsidian-dev` skill before starting work in this repository. Read `~/.codex/skills/obsidian-dev/SKILL.md` directly if skill discovery is unavailable.
+
 This is an Obsidian plugin. The plugin ID is `tasknotes`.
 
 ## Build & Test
