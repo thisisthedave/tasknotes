@@ -70,6 +70,44 @@ function unchangedRecords(before: Record<string, string>, files: Map<string, str
 }
 
 describe("safe migration writes and recovery", () => {
+	it("saves status and priority edits without creating another migration backup", async () => {
+		const h = safetyHarness({});
+		await h.service.initialize();
+		const backups = () => [...h.files.keys()].filter((name) => name.startsWith(".tasknotes/migrations/mdbase-v0.3-"));
+		expect(backups()).toEqual([]);
+		const status = h.plugin.settings.customStatuses.find((entry: { id: string }) => entry.id === "open");
+		const priority = h.plugin.settings.customPriorities.find((entry: { id: string }) => entry.id === "normal");
+		status.icon = "circle-";
+		await h.service.onSettingsChanged();
+		status.icon = "circle-help";
+		status.autoArchive = true;
+		priority.icon = "arrow-up";
+		await h.service.onSettingsChanged();
+		expect(h.files.get("_mdbase/types/task.md")).toContain("icon: circle-help");
+		expect(h.files.get("_mdbase/types/task.md")).toContain("icon: arrow-up");
+		expect(h.files.get("_mdbase/settings/dev.tasknotes.md")).toContain("auto_archive: true");
+		expect(backups()).toEqual([]);
+		expect([...h.files.keys()].some((name) => name.includes("/mdbase-settings-"))).toBe(false);
+	});
+
+	it("does not apply an older staged type over a newer settings edit", async () => {
+		const h = safetyHarness({});
+		await h.service.initialize();
+		const status = h.plugin.settings.customStatuses.find((entry: { id: string }) => entry.id === "open");
+		status.icon = "circle-";
+		const service = h.service as unknown as { writeCanonicalType: (...args: never[]) => Promise<boolean> };
+		const writeType = service.writeCanonicalType.bind(service);
+		jest.spyOn(service, "writeCanonicalType").mockImplementationOnce(async (...args) => {
+			status.icon = "circle-help";
+			return writeType(...args);
+		});
+		await h.service.onSettingsChanged();
+		expect(h.files.get("_mdbase/types/task.md")).toContain("icon: circle-\n");
+		expect(status.icon).toBe("circle-help");
+		await h.service.onSettingsChanged();
+		expect(h.files.get("_mdbase/types/task.md")).toContain("icon: circle-help");
+	});
+
 	it("uses the real bootstrap order, migrating beta metadata before FieldMapper construction", async () => {
 		const h = safetyHarness(fixture("beta0-custom"));
 		delete h.plugin.emitter;
@@ -81,7 +119,7 @@ describe("safe migration writes and recovery", () => {
 				return new FieldMapper(mapping);
 			}
 			expect(h.plugin.fieldMapper).toBeDefined();
-			expect(type(h.files.get("_types/task.md")!).implements[0].version).toBe("0.3.0-rc.6");
+			expect(type(h.files.get("_types/task.md")!).implements[0].version).toBe("0.3.0-rc.7");
 			expect(h.files.has(METADATA_PENDING)).toBe(false);
 			throw new Error("runtime boundary reached");
 		}) }));
@@ -104,7 +142,7 @@ describe("safe migration writes and recovery", () => {
 		expect(h.files.get("mdbase.yaml")).toBe("external");
 		expect([...h.files.keys()]).toEqual(["mdbase.yaml"]);
 	});
-	it.each(["_types/task.md", "_schemas/tasknotes/tasknotes-task.schema.json", "_contracts/tasknotes.task/0.3.0-rc.6.md", "_mdbase/settings/dev.tasknotes.md", "mdbase.yaml"])("rolls back a beta upgrade when %s fails", async (target) => {
+	it.each(["_types/task.md", "_schemas/tasknotes/tasknotes-task.schema.json", "_contracts/tasknotes.task/0.3.0-rc.7.md", "_mdbase/settings/dev.tasknotes.md", "mdbase.yaml"])("rolls back a beta upgrade when %s fails", async (target) => {
 		const before = faultFixture(target);
 		const h = safetyHarness(before);
 		let failed = false;
@@ -122,7 +160,7 @@ describe("safe migration writes and recovery", () => {
 		expect(h.notices.some((notice) => notice.startsWith("TaskNotes updated"))).toBe(false);
 		unchangedRecords(before, h.files);
 		await new MdbaseSpecService(h.plugin).initialize();
-		expect(type(h.files.get("_types/task.md")!).implements[0].version).toBe("0.3.0-rc.6");
+		expect(type(h.files.get("_types/task.md")!).implements[0].version).toBe("0.3.0-rc.7");
 	});
 
 	it.each(["_types/task.md", "mdbase.yaml", METADATA_PENDING])("a torn temp write for %s never corrupts the active file", async (target) => {
@@ -139,7 +177,7 @@ describe("safe migration writes and recovery", () => {
 		for (const [p, content] of Object.entries(before)) expect(h.files.get(p)).toBe(content);
 		expect([...h.files.keys()].some((p) => p.includes(".tasknotes-stage-"))).toBe(false);
 		await new MdbaseSpecService(h.plugin).initialize();
-		expect(type(h.files.get("_types/task.md")!).implements[0].version).toBe("0.3.0-rc.6");
+		expect(type(h.files.get("_types/task.md")!).implements[0].version).toBe("0.3.0-rc.7");
 		unchangedRecords(before, h.files);
 	});
 
@@ -170,7 +208,7 @@ describe("safe migration writes and recovery", () => {
 		const h = safetyHarness(fixture("beta0-custom"));
 		let fired = false;
 		h.hooks.rename = async (_from, to) => {
-			if (!fired && to === "_contracts/tasknotes.task/0.3.0-rc.6.md") {
+			if (!fired && to === "_contracts/tasknotes.task/0.3.0-rc.7.md") {
 				fired = true;
 				h.files.set("_types/task.md", h.files.get("_types/task.md")! + "\nEXTERNAL CHANGE\n");
 				throw new Error("Injected contract failure");
@@ -245,7 +283,7 @@ describe("safe migration writes and recovery", () => {
 		try {
 			await h.service.initialize();
 			expect(h.files.get(orphan)).toBe("RECOVERY COPY FROM EARLIER FAILURE");
-			expect(type(h.files.get("_types/task.md")!).implements[0].version).toBe("0.3.0-rc.6");
+			expect(type(h.files.get("_types/task.md")!).implements[0].version).toBe("0.3.0-rc.7");
 			expect(h.files.has(`${folder}-2/manifest.json`)).toBe(true);
 		} finally { iso.mockRestore(); }
 	});
@@ -299,6 +337,30 @@ describe("safe migration writes and recovery", () => {
 		expect(h.notices[0]).toContain("_types/task.md");
 		expect(h.notices[0]).toContain("_types/second.md");
 		expect(h.notices[0]).toContain("reload");
+	});
+
+	it("checks a task type changed after the duplicate scan before applying it", async () => {
+		const seeded = safetyHarness({});
+		await seeded.service.initialize();
+		const h = safetyHarness(Object.fromEntries(seeded.files));
+		const typePath = "_mdbase/types/task.md";
+		const invalidType = type(h.files.get(typePath)!);
+		invalidType.kind = "invalid";
+		const changed = `---\n${YAML.stringify(invalidType)}---\n`;
+		const service = h.service as unknown as {
+			setAsideSupersededBetaTypes: (...args: never[]) => Promise<boolean>;
+		};
+		const scan = service.setAsideSupersededBetaTypes.bind(service);
+		jest.spyOn(service, "setAsideSupersededBetaTypes").mockImplementationOnce(async (...args) => {
+			const result = await scan(...args);
+			h.files.set(typePath, changed);
+			return result;
+		});
+
+		await h.service.initialize();
+
+		expect(h.files.get(typePath)).toBe(changed);
+		expect(h.notices[0]).toContain(`${typePath} is inconsistent`);
 	});
 
 	it("refuses symlinked metadata directories before modifying external targets", async () => {
@@ -376,4 +438,19 @@ it.each([false, true])("recovers an interrupted new-layout setup, enforcing READ
 		for (const write of intendedWrites) expect(h.files.has(write.path)).toBe(false);
 		expect(h.files.has(METADATA_PENDING)).toBe(false);
 	}
+});
+
+it("rolls back an interrupted settings save using its transient manifest", async () => {
+	const config = "spec_version: 0.3.0\nsettings:\n  types_folder: _mdbase/types\n";
+	const typePath = "_mdbase/types/task.md";
+	const settingsManifest = ".tasknotes/migrations/mdbase-settings-2026-11-23T00-00-00-000Z.json";
+	const snapshots = [{ path: typePath, content: "original type" }, { path: "mdbase.yaml", content: config }];
+	const intendedWrites = [{ path: typePath, content: "changed type" }, snapshots[1]];
+	const journal = JSON.stringify({ settingsManifest, snapshots, intendedWrites }, null, 2);
+	const h = safetyHarness({ [METADATA_PENDING]: journal, [settingsManifest]: journal, [typePath]: "changed type", "mdbase.yaml": config });
+	const transaction = new MetadataTransaction(new SafeMetadata(h.adapter), h.adapter.mkdir, h.adapter.remove);
+	await transaction.recover();
+	expect(h.files.get(typePath)).toBe("original type");
+	expect(h.files.has(METADATA_PENDING)).toBe(false);
+	expect(h.files.has(settingsManifest)).toBe(false);
 });

@@ -18,6 +18,7 @@ import {
 } from "../types";
 import { TaskLinkDetectionService } from "../services/TaskLinkDetectionService";
 import { TaskLinkWidget } from "./TaskLinkWidget";
+import { taskLinkOverlayDisabled } from "./taskLinkOverlayScope";
 import { createTaskNotesLogger } from "../utils/tasknotesLogger";
 import {
 	formatTaskLinkSubpathDisplayText,
@@ -29,6 +30,9 @@ const tasknotesLogger = createTaskNotesLogger({ tag: "Editor/TaskLinkOverlay" })
 // Define a state effect for task updates
 const taskUpdateEffect = StateEffect.define<{ taskPath?: string }>();
 const standaloneTaskLinkLine = Decoration.line({ class: "tasknotes-inline-widget-host" });
+const standaloneTaskItemLine = Decoration.line({
+	class: "tasknotes-inline-widget-host tasknotes-inline-widget-host--task-item",
+});
 
 interface ParsedTaskLink {
 	linkPath: string;
@@ -128,8 +132,11 @@ export function createTaskLinkViewPlugin(plugin: TaskNotesPlugin) {
 				// Store the updated view reference
 				this.view = update.view;
 
-				// Only process if overlay is enabled in settings
-				if (!plugin?.settings?.enableTaskLinkOverlay) {
+				// Only process if overlay is enabled in settings and for this editor
+				if (
+					!plugin?.settings?.enableTaskLinkOverlay ||
+					update.state.facet(taskLinkOverlayDisabled)
+				) {
 					this.decorations = Decoration.none;
 					return;
 				}
@@ -178,7 +185,10 @@ export function createTaskLinkViewPlugin(plugin: TaskNotesPlugin) {
 
 			buildDecorations(view: EditorView): DecorationSet {
 				try {
-					if (!plugin?.settings?.enableTaskLinkOverlay) {
+					if (
+						!plugin?.settings?.enableTaskLinkOverlay ||
+						view.state.facet(taskLinkOverlayDisabled)
+					) {
 						return Decoration.none;
 					}
 
@@ -426,7 +436,9 @@ export function buildTaskLinkDecorations(
 					// A standalone widget stays inline so CodeMirror's widget buffers share
 					// its line; the line itself is the size container for narrow layouts.
 					if (!inSentence) {
-						builder.add(lineStart, lineStart, standaloneTaskLinkLine);
+						// A checkbox line also holds the checkbox and the convert button.
+						const onTaskItem = /^\s*(?:[-*+]|\d+\.)\s+\[.\]\s/.test(text.slice(lineStart, link.start));
+						builder.add(lineStart, lineStart, onTaskItem ? standaloneTaskItemLine : standaloneTaskLinkLine);
 					}
 					builder.add(link.start, link.end, decoration);
 				}

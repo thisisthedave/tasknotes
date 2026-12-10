@@ -1,3 +1,4 @@
+import { vaultDate } from "../utils/vaultTime";
 import { uiData } from "../i18n/dataText";
 import { openTaskPropertyPicker, tasksForPropertyAction } from "./taskPropertyPickers";
 import type { MessageSuffix } from "../i18n/concepts";
@@ -44,7 +45,8 @@ import {
 } from "./renderers/linkRenderer";
 import { renderContextsValue, renderTagsValue, type TagServices } from "./renderers/tagRenderer";
 import { normalizeDependencyEntry, resolveDependencyEntry } from "../utils/dependencyUtils";
-import { relativeDay } from "./kit/dateLabel";
+import { getActiveBlockedByTaskPaths } from "./taskCardRelationships";
+import { relativeDay, relativeDayLabels } from "./kit/dateLabel";
 import { createTaskNotesLogger } from "../utils/tasknotesLogger";
 
 const tasknotesLogger = createTaskNotesLogger({ tag: "Ui/TaskCardProperties" });
@@ -145,7 +147,7 @@ function getDependencyDisplayLink(
 	return null;
 }
 
-function attachDateClickHandler(
+export function attachDateClickHandler(
 	span: HTMLElement,
 	task: TaskInfo,
 	plugin: TaskNotesPlugin,
@@ -279,9 +281,9 @@ const PROPERTY_RENDERERS: Record<string, PropertyRenderer> = {
 	contexts: (element, value, task, plugin) => {
 		if (Array.isArray(value)) {
 			const tagServices: TagServices = {
-				onTagClick: async (context) => {
-					const searchTag = context.startsWith("@") ? context.slice(1) : context;
-					await plugin.openTagsPane(`#${searchTag}`);
+				onContextClick: async (context) => {
+					const contextsField = plugin.fieldMapper.toUserField("contexts") || "contexts";
+					await plugin.openPropertySearch(contextsField, context);
 				},
 				linkServices: {
 					translate: plugin.i18n.translate.bind(plugin.i18n),
@@ -449,7 +451,11 @@ const PROPERTY_RENDERERS: Record<string, PropertyRenderer> = {
 	},
 	blocked: (element, value, task, plugin, options) => {
 		if (value === true) {
-			const blockedCount = task.blockedBy?.length ?? 0;
+			const blockedByPaths = getActiveBlockedByTaskPaths(task, plugin);
+			if ((task.blockedBy?.length ?? 0) > 0 && blockedByPaths.length === 0) {
+				return;
+			}
+			const blockedCount = blockedByPaths.length;
 			const label = getTaskCardPropertyLabel("blocked", plugin, options?.propertyLabels);
 			element.textContent = blockedCount > 0 ? `${label} (${blockedCount})` : label;
 			element.classList.add("task-card__metadata-pill--blocked");
@@ -864,6 +870,7 @@ function getRelativeCardDay(dateString: string, plugin: TaskNotesPlugin): string
 	}
 	if (Number.isNaN(target.getTime())) return null;
 	const days = Math.round((target.getTime() - getTodayLocal().getTime()) / DAY_MS);
+	if (days === 0) return plugin.i18n.translate(relativeDayLabels.today);
 	if (days === -1) return plugin.i18n.translate(msg({ message: "Yesterday", context: "ui.taskCard.relativeYesterday" }));
 	if (days === 1) return plugin.i18n.translate(msg({ message: "Tomorrow", context: "ui.taskCard.relativeTomorrow" }));
 	if (days < -1 && days > -7) return plugin.i18n.translate(msg({ message: "{count, plural, one {# day ago} other {# days ago}}", context: "ui.taskCard.relativeDaysAgo" }), { count: -days });
@@ -899,7 +906,7 @@ function formatCardDate(
 
 function getTaskCardDateFormat(dateString: string): string {
 	const year = Number(getDatePart(dateString).slice(0, 4));
-	return Number.isInteger(year) && year !== new Date().getFullYear() ? "MMM d, yyyy" : "MMM d";
+	return Number.isInteger(year) && year !== vaultDate().getFullYear() ? "MMM d, yyyy" : "MMM d";
 }
 
 /** Short value in the row. The full sentence moves to the tooltip. */
@@ -1028,7 +1035,6 @@ function renderScheduledDateProperty(
 						time: timeDisplay,
 					});
 	} else {
-		// Past scheduled dates are shown muted; only overdue due dates carry a warning.
 		const { display, fullDisplay } = formatCardDate(scheduled, plugin);
 		scheduledDateText = tTaskCard(plugin, "scheduledLabel", { label: scheduledLabel, display });
 		if (fullDisplay) {

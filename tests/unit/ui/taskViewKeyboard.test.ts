@@ -41,7 +41,8 @@ function harness(selectOnHover = false, resolveTaskShortcut?: TaskViewKeyboardOp
 		reveal, create: jest.fn(), search: jest.fn(), refreshSelection: jest.fn(),
 	});
 	const first = root.querySelector<HTMLElement>('[data-task-path="first.md"]')!;
-	return { root, first, dispose, toggleSelection, clearSelection, reveal, keymap: plugin.app.keymap };
+	const taskUpdated = jest.mocked(plugin.emitter.on).mock.calls[0][1];
+	return { root, first, dispose, keymap: plugin.app.keymap, toggleSelection, clearSelection, reveal, taskUpdated };
 }
 
 afterEach(() => { document.body.replaceChildren(); jest.clearAllMocks(); });
@@ -89,6 +90,49 @@ it.each([
 		expect(event.defaultPrevented).toBe(true);
 		expect(dispatch).toHaveBeenCalledTimes(1);
 		expect(dispatch).toHaveBeenCalledWith(expectedAction, "first.md");
+	} finally {
+		state.dispose();
+	}
+});
+
+it("keeps pointer edits from revealing a virtual card as it scrolls out of range", async () => {
+	const state = harness();
+	try {
+		state.first.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+		state.taskUpdated({ originalTask: { path: "first.md" }, updatedTask: { path: "first.md" } });
+		const editedCard = state.first.cloneNode(true) as HTMLElement;
+		state.first.replaceWith(editedCard);
+		await Promise.resolve();
+		editedCard.remove();
+		await Promise.resolve();
+		await new Promise(requestAnimationFrame);
+		expect(state.reveal).not.toHaveBeenCalled();
+	} finally {
+		state.dispose();
+	}
+});
+
+it("allows one reveal after a keyboard edit and lets the user scroll away", async () => {
+	const state = harness();
+	try {
+		state.root.focus();
+		state.root.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
+		expect(state.reveal).toHaveBeenCalledWith("first.md");
+		state.reveal.mockClear();
+
+		state.taskUpdated({ originalTask: { path: "first.md" }, updatedTask: { path: "first.md" } });
+		state.first.remove();
+		await Promise.resolve();
+		await new Promise(requestAnimationFrame);
+		expect(state.reveal).toHaveBeenCalledTimes(1);
+		expect(state.reveal).toHaveBeenCalledWith("first.md");
+
+		state.root.prepend(state.first);
+		await Promise.resolve();
+		state.first.remove();
+		await Promise.resolve();
+		await new Promise(requestAnimationFrame);
+		expect(state.reveal).toHaveBeenCalledTimes(1);
 	} finally {
 		state.dispose();
 	}

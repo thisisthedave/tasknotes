@@ -237,7 +237,7 @@ describe("BasesTaskCardKeyboardController.handleActionKeyDown", () => {
 			inputOwnershipController: { noteOverlayOpening },
 			buildActionContext: () => ({} as any),
 		};
-		const event = new KeyboardEvent("keydown", { key: "t", cancelable: true });
+		const event = new KeyboardEvent("keydown", { key: "T", shiftKey: true, cancelable: true });
 
 		proto.handleActionKeyDown.call(mockThis, event, false);
 

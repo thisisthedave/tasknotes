@@ -12,8 +12,9 @@ import {
 	taskNotesStatusBehavior,
 	type TaskNotesAppSettingsValues,
 } from "@tasknotes/model/settings";
-import { TASKNOTES_SPEC_VERSION as TASKNOTES_CONTRACT_VERSION } from "@tasknotes/model";
-import YAML from "yaml";
+import { TASKNOTES_SPEC_VERSION as MODEL_CONTRACT_VERSION } from "@tasknotes/model";
+import { TASKNOTES_TASK_CONTRACT_VERSION } from "./canonicalTaskNotesPack";
+import YAML, { isSeq } from "yaml";
 import { validateContractMapping, validateTaskBinding, validationIssues, compileRecordSchema } from "./mdbase/contractValidation";
 import { preserveUnownedCanonicalSettings } from "./mdbase/preserveCanonical";
 import { requireFrontmatter as splitFrontmatter } from "./mdbase/frontmatter";
@@ -21,6 +22,7 @@ import { resolveRetainedUserFields } from "./mdbase/resolveUserFields";
 
 import { DEFAULT_SETTINGS } from "../settings/defaults";
 import type { TaskNotesSettings, UserMappedField } from "../types/settings";
+import { hasUsablePropertyTaskIdentification } from "../utils/taskIdentification";
 
 type UnknownRecord = Record<string, unknown>;
 type DocumentPath = Array<string | number>;
@@ -33,6 +35,7 @@ export type ParsedMdbaseTaskType = {
 export type CanonicalTypeValidationResult = { valid: true } | { valid: false; issues: string[] };
 
 const MANAGED_OPTIONAL_PATHS: DocumentPath[] = [
+	["schema", "value", "required"],
 	["x-tasknotes-generator", "omitted_collection_paths"],
 	["x-tasknotes-generator", "legacy_compatibility"],
 ];
@@ -52,47 +55,58 @@ export function parseMdbaseTaskTypeDocument(markdown: string): ParsedMdbaseTaskT
 	return { type: value, body: parts.body };
 }
 
-/**
- * tasknotes.task versions written by earlier TaskNotes releases. rc.6 moved
- * app behaviour (templates, archive moves, time tracking, checkbox resets, the
- * link format, NLP triggers and per-status automation) from the binding to the
- * TaskNotes settings record; nothing else changed since rc.3 but the optional
- * assignees. Such a type is read as the current version, with those settings
- * taken from its binding where the record lacks them, and then rewritten.
- */
-export const PREVIOUS_TASKNOTES_CONTRACT_VERSIONS: readonly string[] = ["0.3.0-rc.5", "0.3.0-rc.3"];
+const PREVIOUS_TASKNOTES_CONTRACT_VERSIONS: readonly string[] = [
+	MODEL_CONTRACT_VERSION, "0.3.0-rc.5", "0.3.0-rc.4", "0.3.0-rc.3",
+];
 
-/**
- * Returns the type with an earlier TaskNotes implementation lifted to the
- * current contract version, whether it needed lifting, and the earlier binding
- * (which still holds the settings rc.6 moved to the settings record). A type
- * that already implements the current version, or no TaskNotes version, is
- * returned as is.
- */
+function withContractVersion(type: UnknownRecord, from: string, to: string): UnknownRecord {
+	if (!Array.isArray(type.implements)) return type;
+	return {
+		...type,
+		implements: type.implements.map((entry: unknown) =>
+			isRecord(entry) && entry.contract === "tasknotes.task" && entry.version === from
+				? { ...entry, version: to }
+				: entry
+		),
+	};
+}
+
+/** The pinned model can still interpret the rc.7 binding, whose shape is unchanged from rc.6. */
+function forModel(type: UnknownRecord): UnknownRecord {
+	return withContractVersion(type, TASKNOTES_TASK_CONTRACT_VERSION, MODEL_CONTRACT_VERSION);
+}
+
+/** Lift a known earlier type for reading. Persisting the lift is a separate metadata transaction. */
 export function withCurrentTaskNotesContract(type: UnknownRecord): {
 	type: UnknownRecord;
 	outdated: boolean;
 	legacyBinding?: UnknownRecord;
-	/** The tasknotes.task version the file implemented before the upgrade. */
 	previousVersion?: string;
 } {
 	if (!Array.isArray(type.implements) || taskNotesImplementation(type)) {
 		return { type, outdated: false };
 	}
 	const previous = type.implements.find(
-		(value): value is UnknownRecord =>
+		(value): value is UnknownRecord & { version: string } =>
 			isRecord(value) &&
 			value.contract === "tasknotes.task" &&
 			typeof value.version === "string" &&
 			PREVIOUS_TASKNOTES_CONTRACT_VERSIONS.includes(value.version)
 	);
 	if (!previous) return { type, outdated: false };
-	const legacyBinding = asRecord(cloneValue(previous.binding)) ?? undefined;
-	const upgraded = upgradeTaskNotesMdbaseTypeContract(type).type;
+	const previousVersion = previous.version;
+	const legacyBinding = previousVersion === MODEL_CONTRACT_VERSION
+		? undefined
+		: asRecord(cloneValue(previous.binding)) ?? undefined;
+	// The catalog also retains rc.4. Its binding follows the same legacy settings layout as rc.5.
+	const modelInput = withContractVersion(type, "0.3.0-rc.4", "0.3.0-rc.5");
+	const upgraded = previousVersion === MODEL_CONTRACT_VERSION
+		? type
+		: upgradeTaskNotesMdbaseTypeContract(modelInput).type;
 	return {
-		type: upgraded,
+		type: withContractVersion(upgraded, MODEL_CONTRACT_VERSION, TASKNOTES_TASK_CONTRACT_VERSION),
 		outdated: true,
-		previousVersion: previous.version as string,
+		previousVersion,
 		...(legacyBinding ? { legacyBinding } : {}),
 	};
 }
@@ -111,7 +125,12 @@ export function hasLegacyAppSettings(binding: unknown): boolean {
  */
 export function withAgreedVocabulary(type: UnknownRecord): UnknownRecord {
 	try {
-		return reconcileTaskNotesMdbaseTypeVocabulary(type);
+		const modelType = forModel(type);
+		const reconciled = reconcileTaskNotesMdbaseTypeVocabulary(modelType);
+		if (reconciled === modelType) return type;
+		return taskNotesImplementation(type)
+			? withContractVersion(reconciled, MODEL_CONTRACT_VERSION, TASKNOTES_TASK_CONTRACT_VERSION)
+			: reconciled;
 	} catch {
 		return type;
 	}
@@ -134,7 +153,7 @@ export function validateCanonicalTaskType(source: UnknownRecord): CanonicalTypeV
 	}
 	if (!implementation) {
 		issues.push(
-			`implements must contain tasknotes.task ${TASKNOTES_CONTRACT_VERSION}`
+			`implements must contain tasknotes.task ${TASKNOTES_TASK_CONTRACT_VERSION}`
 		);
 	}
 	if (!extension) {
@@ -218,6 +237,18 @@ export type CanonicalAppSettingsSources = {
 	legacyBinding?: UnknownRecord;
 };
 
+function reconcileEntries<T extends { id: string }>(current: T[], resolved: T[]): T[] {
+	const byId = new Map(current.map((entry) => [entry.id, entry]));
+	return resolved.map((entry) => {
+		const existing = byId.get(entry.id);
+		if (!existing) return { ...entry };
+		for (const key of Object.keys(existing) as Array<keyof T>) {
+			if (!Object.prototype.hasOwnProperty.call(entry, key)) delete existing[key];
+		}
+		return Object.assign(existing, entry);
+	});
+}
+
 /**
  * Apply a canonical type, and the app settings from the settings record, to the
  * plugin settings. With a `record` (empty when there is no record), each app
@@ -230,29 +261,32 @@ export function applyCanonicalTaskTypeToSettings(
 	type: UnknownRecord,
 	sources: CanonicalAppSettingsSources = {}
 ): void {
-	const localAppSettings = appSettingsFromPluginSettings(settings);
+	const modelType = forModel(type);
 	const modelConfig = resolveTaskNotesModelConfigFromMdbaseType(
-		type,
+		modelType,
 		buildTaskNotesModelConfig(settings)
 	);
 	// Resolve all owned fields before mutating any settings. Unknown owned schemas
 	// must stop import, rather than becoming deletions on an unrelated later save.
 	modelConfig.userFields = resolveRetainedUserFields(type, settings.userFields ?? [], modelConfig.userFields, Object.values(modelConfig.fieldMapping));
-	const extension = asRecord(taskNotesImplementation(type)?.binding) ?? {};
+	const extension = asRecord(taskNotesImplementation(modelType, MODEL_CONTRACT_VERSION)?.binding) ?? {};
 	const title = asRecord(extension.title);
-	const appSettings = resolveTaskNotesAppSettings(sources.record, {
-		legacyBinding: sources.legacyBinding,
-		...(sources.record ? {} : { fallback: localAppSettings }),
-	}).values;
+	const appSettings =
+		sources.record || sources.legacyBinding
+			? resolveTaskNotesAppSettings(sources.record, {
+					legacyBinding: sources.legacyBinding,
+					...(sources.record ? {} : { fallback: appSettingsFromPluginSettings(settings) }),
+				}).values
+			: null;
 	const collectionPath = recordAt(type, ["collection", "path"]);
 
 	const excludedFolders = asRecord(type["x-tasknotes-generator"])?.excluded_folders;
 	if (Array.isArray(excludedFolders) && excludedFolders.every((folder) => typeof folder === "string")) {
 		settings.excludedFolders = excludedFolders.join(", ");
 	}
-	settings.fieldMapping = { ...modelConfig.fieldMapping };
-	settings.customStatuses = modelConfig.statuses.map((status) => ({ ...status }));
-	settings.customPriorities = modelConfig.priorities.map((priority) => ({ ...priority }));
+	Object.assign(settings.fieldMapping, modelConfig.fieldMapping);
+	settings.customStatuses = reconcileEntries(settings.customStatuses, modelConfig.statuses);
+	settings.customPriorities = reconcileEntries(settings.customPriorities, modelConfig.priorities);
 	settings.defaultTaskStatus = modelConfig.defaults.status;
 	settings.defaultTaskPriority = modelConfig.defaults.priority;
 	settings.taskIdentificationMethod = modelConfig.taskIdentification.method;
@@ -260,10 +294,10 @@ export function applyCanonicalTaskTypeToSettings(
 	settings.taskPropertyName = modelConfig.taskIdentification.propertyName;
 	settings.taskPropertyValue = modelConfig.taskIdentification.propertyValue;
 	settings.storeTitleInFilename = modelConfig.storeTitleInFilename;
-	settings.userFields = mergeResolvedUserFields(
-		settings.userFields ?? [],
-		modelConfig.userFields,
-		recordAt(type, ["schema", "value", "properties"]) ?? {}
+	const existingFields = settings.userFields ?? [];
+	settings.userFields = reconcileEntries(
+		existingFields,
+		mergeResolvedUserFields(existingFields, modelConfig.userFields, recordAt(type, ["schema", "value", "properties"]) ?? {})
 	);
 	settings.maintainDueDateOffsetInRecurring = modelConfig.recurrence.maintainDueDateOffset;
 
@@ -284,7 +318,9 @@ export function applyCanonicalTaskTypeToSettings(
 		typeof title?.custom_filename_template === "string"
 			? title.custom_filename_template
 			: settings.customFilenameTemplate;
-	applyAppSettingsToPluginSettings(settings, appSettings);
+	if (appSettings) {
+		applyAppSettingsToPluginSettings(settings, appSettings);
+	}
 }
 
 /** The settings-record values the plugin settings describe. */
@@ -307,18 +343,14 @@ export function applyAppSettingsToPluginSettings(
 	settings: TaskNotesSettings,
 	values: TaskNotesAppSettingsValues
 ): void {
-	settings.customStatuses = settings.customStatuses.map((status) => {
+	for (const status of settings.customStatuses) {
 		const behavior = taskNotesStatusBehavior(values, status);
-		const next = {
-			...status,
-			excludeFromCycle: behavior.exclude_from_cycle,
-			autoArchive: behavior.auto_archive,
-			autoArchiveDelay: behavior.auto_archive_delay_minutes,
-		};
-		if (behavior.next_status) next.nextStatus = behavior.next_status;
-		else delete next.nextStatus;
-		return next;
-	});
+		status.excludeFromCycle = behavior.exclude_from_cycle;
+		status.autoArchive = behavior.auto_archive;
+		status.autoArchiveDelay = behavior.auto_archive_delay_minutes;
+		if (behavior.next_status) status.nextStatus = behavior.next_status;
+		else delete status.nextStatus;
+	}
 	settings.resetCheckboxesOnRecurrence = values.reset_body_checkboxes_on_recurrence;
 	settings.autoStopTimeTrackingOnComplete = values.auto_stop_time_tracking_on_complete;
 	if (values.nlp_triggers) {
@@ -335,13 +367,12 @@ export function applyAppSettingsToPluginSettings(
 	settings.moveArchivedTasks = values.move_on_archive;
 	// An empty folder means the client's default.
 	settings.archiveFolder = values.archive_folder || DEFAULT_SETTINGS.archiveFolder;
-	settings.taskCreationDefaults = {
-		...settings.taskCreationDefaults,
+	Object.assign(settings.taskCreationDefaults, {
 		useBodyTemplate: values.template_enabled,
 		bodyTemplate: values.template_path,
 		useOccurrenceBodyTemplate: values.occurrence_template_enabled,
 		occurrenceBodyTemplate: values.occurrence_template_path,
-	};
+	});
 }
 
 /** Fingerprint of the settings kept in the TaskNotes settings record. */
@@ -387,6 +418,29 @@ export function buildTaskNotesModelConfig(settings: TaskNotesSettings) {
 			triggers: (settings.nlpTriggers?.triggers ?? []).map((trigger) => ({ ...trigger })),
 		},
 	};
+}
+
+/**
+ * Whether portable settings needed to write a valid canonical task type are
+ * incomplete (for example, property identification without a property name,
+ * tag identification with an empty tag, or custom filename format without a
+ * template). Canonical sync waits until these are filled in instead of writing
+ * a fallback or failing mid-edit.
+ */
+export function hasIncompletePortableSettings(settings: TaskNotesSettings): boolean {
+	if (settings.taskIdentificationMethod === "property") {
+		if (!hasUsablePropertyTaskIdentification(settings)) return true;
+	} else if (!settings.taskTag?.trim()) {
+		return true;
+	}
+	if (
+		!settings.storeTitleInFilename &&
+		settings.taskFilenameFormat === "custom" &&
+		!settings.customFilenameTemplate?.trim()
+	) {
+		return true;
+	}
+	return false;
 }
 
 /** Fingerprint of the settings kept in the canonical task type. */
@@ -435,11 +489,15 @@ export function mergeCanonicalTaskTypeDocument(
 		throw new Error("The existing mdbase type frontmatter must be an object.");
 	}
 
+	const previousIdField = asRecord(
+		existingImplementationsFor(existingValue).find((entry) => entry.contract === "tasknotes.task")?.fields
+	)?.id;
 	const desired = preserveUnownedCanonicalSettings(existingValue, generated.type);
 	const existingImplementations = Array.isArray(existingValue.implements)
 		? existingValue.implements.filter(isRecord)
 		: [];
-	const desiredImplementation = taskNotesImplementation(desired);
+	const desiredImplementation = taskNotesImplementation(desired)
+		?? taskNotesImplementation(desired, MODEL_CONTRACT_VERSION);
 	if (!desiredImplementation) {
 		throw new Error("The generated mdbase type has no TaskNotes implementation.");
 	}
@@ -450,6 +508,10 @@ export function mergeCanonicalTaskTypeDocument(
 	document.setIn(["implements"], mergedImplementations);
 
 	deleteStaleManagedFields(document, existingValue, desired);
+	// A renamed ID property keeps one generator: the one preserved under the new name.
+	if (typeof previousIdField === "string" && previousIdField !== asRecord(desiredImplementation.fields)?.id) {
+		document.deleteIn(["lifecycle", "on_create", "set", previousIdField]);
+	}
 	for (const path of MANAGED_OPTIONAL_PATHS) {
 		if (!hasPath(desired, path)) {
 			document.deleteIn(path);
@@ -506,7 +568,7 @@ function validateTaskIdentification(type: UnknownRecord, issues: string[]): void
 
 /** The copies of a status or priority list or default that still differ. */
 function vocabularyMirrorIssues(type: UnknownRecord, fieldRoles: UnknownRecord | null): string[] {
-	return taskNotesMdbaseTypeDisagreements(type).flatMap(({ list, part }) => {
+	return taskNotesMdbaseTypeDisagreements(forModel(type)).flatMap(({ list, part }) => {
 		const fieldName = typeof fieldRoles?.[list] === "string" ? fieldRoles[list] : list;
 		if (part === "schema-enum") return [`${list}.values contradicts schema enum for ${fieldName}`];
 		if (part === "schema-default") return [`${list}.default contradicts the schema default for ${fieldName}`];
@@ -520,6 +582,10 @@ function validateUniqueStrings(values: string[], label: string, issues: string[]
 	if (new Set(values).size !== values.length) {
 		issues.push(`${label} values must be unique`);
 	}
+}
+
+function existingImplementationsFor(type: UnknownRecord): UnknownRecord[] {
+	return Array.isArray(type.implements) ? type.implements.filter(isRecord) : [];
 }
 
 function deleteStaleManagedFields(
@@ -536,6 +602,20 @@ function deleteStaleManagedFields(
 	);
 	const stale = previous.filter((field) => !next.has(field));
 	if (stale.length === 0) return;
+
+	const staleSet = new Set(stale);
+	const requiredNode = document.getIn(["schema", "value", "required"], true);
+	if (isSeq(requiredNode)) {
+		for (let index = requiredNode.items.length - 1; index >= 0; index--) {
+			const entry = requiredNode.get(index);
+			if (typeof entry === "string" && staleSet.has(entry)) {
+				requiredNode.delete(index);
+			}
+		}
+		if (requiredNode.items.length === 0) {
+			document.deleteIn(["schema", "value", "required"]);
+		}
+	}
 
 	const links = recordAt(existing, ["collection", "links"]) ?? {};
 	for (const field of stale) {
@@ -614,14 +694,14 @@ function isTaskFilenameFormat(value: unknown): value is TaskNotesSettings["taskF
 	);
 }
 
-function taskNotesImplementation(type: UnknownRecord): UnknownRecord | null {
+function taskNotesImplementation(type: UnknownRecord, version = TASKNOTES_TASK_CONTRACT_VERSION): UnknownRecord | null {
 	if (!Array.isArray(type.implements)) return null;
 	return (
 		type.implements.find(
 			(value) =>
 				isRecord(value) &&
 				value.contract === "tasknotes.task" &&
-				value.version === TASKNOTES_CONTRACT_VERSION
+				value.version === version
 		) ?? null
 	);
 }

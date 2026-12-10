@@ -14,6 +14,8 @@
     --tn-type-md: calc(var(--tn-type-base) * 0.875);
     --tn-type-lg: calc(var(--tn-type-base) * 1.125);
     --tn-type-xl: calc(var(--tn-type-base) * 1.5);
+    /* Compact Kanban metadata stays one step below standard card metadata. */
+    --tn-kanban-compact-metadata-size: calc(var(--tn-type-base) * 0.6875);
     /* Interface chrome (menus, pickers, toasts, buttons, key hints, board and group headers)
        follows Obsidian's UI sizes rather than the reading size, as Obsidian's own chrome does. */
     --tn-ui-type-xs: var(--font-ui-smaller, 12px);
@@ -47,6 +49,7 @@
     --tn-radius-full: 999px;
     --tn-menu-radius: var(--menu-radius, var(--tn-radius-lg));
     --tn-menu-shadow: var(--shadow-s);
+    --tn-sheet-shadow: var(--tn-menu-shadow), 0 0 0 100vmax var(--background-modifier-cover);
     --tn-menu-padding: var(--size-2-3, var(--tn-space-1));
     --tn-picker-width: 320px;
 
@@ -130,6 +133,7 @@
     --tn-warning-text: color-mix(in srgb, var(--tn-warning) 60%, var(--tn-text-normal));
     --tn-success: var(--color-green, var(--text-success));
     --tn-info: var(--color-blue, var(--text-accent));
+    --tn-info-text: color-mix(in srgb, var(--tn-info) 75%, var(--tn-text-normal));
 
     --tn-color-success: var(--tn-success);
     --tn-color-warning: var(--tn-warning);

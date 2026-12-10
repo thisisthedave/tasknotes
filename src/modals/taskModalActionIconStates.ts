@@ -164,13 +164,16 @@ function updateStatusIcon(
 	renderConfiguredGlyph(icon, statusConfig?.icon, statusGlyph, (host) =>
 		renderStatusGlyph(host, statusGlyph)
 	);
+	// With a rule, Status sets the series' own status (#2632).
+	const series = Boolean(state.recurrenceRule);
 	updateConfiguredValueIcon(icon, context, {
 		isActive: Boolean(state.status && state.status !== state.defaultStatus),
-		activeTooltipKey: msg({
-			message: "Status: {value}",
-			context: "modals.task.tooltips.statusValue",
-		}),
-		defaultTooltipKey: msg({ message: "Set status", context: "modals.task.actions.status" }),
+		activeTooltipKey: series
+			? msg({ message: "Series status: {value}", context: "modals.task.tooltips.seriesStatusValue" })
+			: msg({ message: "Status: {value}", context: "modals.task.tooltips.statusValue" }),
+		defaultTooltipKey: series
+			? msg({ message: "Set series status", context: "modals.task.actions.seriesStatus" })
+			: msg({ message: "Set status", context: "modals.task.actions.status" }),
 		label: statusLabel,
 		color: statusConfig?.color,
 	});
@@ -182,7 +185,7 @@ function renderConfiguredGlyph(
 	state: unknown,
 	render: (host: HTMLElement) => void
 ): void {
-	const iconElement = icon.querySelector<HTMLElement>(".icon");
+	const iconElement = icon.querySelector<HTMLElement>(".tn-task-modal__action-glyph");
 	const signature = customIcon ?? JSON.stringify(state);
 	if (!iconElement || iconElement.dataset.glyphSignature === signature) return;
 	iconElement.empty();
@@ -205,7 +208,7 @@ function updatePriorityIcon(
 	renderConfiguredGlyph(icon, priorityConfig?.icon, priorityGlyph, (host) =>
 		renderPriorityGlyph(host, priorityGlyph)
 	);
-	const glyphElement = icon.querySelector<HTMLElement>(".icon");
+	const glyphElement = icon.querySelector<HTMLElement>(".tn-task-modal__action-glyph");
 	if (glyphElement)
 		glyphElement.hidden = !hasVisiblePriority(state.priority, state.priorityConfigs);
 	updateConfiguredValueIcon(icon, context, {
@@ -249,7 +252,7 @@ function updateConfiguredValueIcon(
 		setTooltip(icon, label, { placement: "top" });
 	}
 
-	const iconElement = icon.querySelector<HTMLElement>(".icon");
+	const iconElement = icon.querySelector<HTMLElement>(".tn-task-modal__action-glyph");
 	if (!iconElement) return;
 
 	if (options.color) {

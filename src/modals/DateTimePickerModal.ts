@@ -1,3 +1,4 @@
+import { vaultDate } from "../utils/vaultTime";
 import { applyModalShell, renderModalSubmitHint } from "../ui/kit/modal";
 import { msg } from "@lingui/core/macro";
 import { App, Modal, setIcon } from "obsidian";
@@ -7,7 +8,7 @@ import { NaturalLanguageParser, type ParsedTaskData } from "../services/NaturalL
 import { attachDateInputBehavior } from "../ui/dateInputBehavior";
 import { renderMonthCalendar } from "../ui/kit/monthCalendar";
 import { uiNumber } from "../i18n/formatters";
-import { formatDateForStorage } from "../utils/dateUtils";
+import { formatDateForStorage, getFirstDayOfNextWeek } from "../utils/dateUtils";
 
 export interface DateTimePickerOptions {
 	currentDate?: string | null;
@@ -75,13 +76,6 @@ export function parseNaturalLanguageDateTime(
 function addDays(date: Date, days: number): Date {
 	const result = new Date(date);
 	result.setDate(result.getDate() + days);
-	return result;
-}
-
-function nextMonday(from: Date): Date {
-	const result = new Date(from);
-	const daysUntilMonday = (1 - result.getDay() + 7) % 7 || 7;
-	result.setDate(result.getDate() + daysUntilMonday);
 	return result;
 }
 
@@ -164,7 +158,7 @@ export class DateTimePickerModal extends Modal {
 	}
 
 	private renderQuickActions(container: HTMLElement): void {
-		const today = new Date();
+		const today = vaultDate();
 		const quickActions = [
 			{
 				label: this.translate(msg({ message: "Today", context: "views.agenda.today" })),
@@ -180,7 +174,7 @@ export class DateTimePickerModal extends Modal {
 				label: this.translate(
 					msg({ message: "Next week", context: "settings.defaults.options.nextWeek" })
 				),
-				date: nextMonday(today),
+				date: getFirstDayOfNextWeek(today, this.options.plugin?.settings.calendarViewSettings?.firstDay),
 			},
 		];
 
@@ -347,7 +341,7 @@ export class DateTimePickerModal extends Modal {
 		if (!this.monthCalendarEl) return;
 		const selectedValue = this.selectedDate ? new Date(`${this.selectedDate}T00:00:00Z`) : null;
 		const selected = selectedValue && Number.isFinite(selectedValue.getTime()) ? selectedValue : null;
-		const today = new Date();
+		const today = vaultDate();
 		const todayKey = formatCalendarDate(today.getFullYear(), today.getMonth(), today.getDate());
 		const displayed = month ?? selected ?? new Date(`${todayKey}T00:00:00Z`);
 		const focusValue = focusDate ?? (selected && selected.getUTCFullYear() === displayed.getUTCFullYear() && selected.getUTCMonth() === displayed.getUTCMonth()

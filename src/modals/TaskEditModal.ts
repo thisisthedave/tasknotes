@@ -113,7 +113,8 @@ export class TaskEditModal extends TaskModal {
 		this.form.values.reminders = formState.reminders;
 		this.attachmentEntries = createLinkedAttachmentEntries(
 			this.task.attachments,
-			this.task.path
+			this.task.path,
+			this.resolveAttachmentLink
 		);
 		this.form.values.details = formState.details;
 		this.originalDetails = formState.originalDetails;
@@ -359,7 +360,23 @@ export class TaskEditModal extends TaskModal {
 
 			if (hasTaskChanges) {
 				try {
-					const receipt = await captureTaskUndo(this.plugin, this.task, () => this.plugin.taskService.updateTask(this.task, changes));
+					const receipt = await captureTaskUndo(this.plugin, this.task, async () => {
+						const updated = await this.plugin.taskService.updateTask(this.task, changes);
+						if (typeof changes.details !== "string") return updated;
+						const file = this.app.vault.getAbstractFileByPath(updated.path);
+						if (!(file instanceof TFile)) return updated;
+						try {
+							// Capture Undo after Obsidian updates the saved links.
+							return await this.applyPastedImageNames(updated, file);
+						} catch (error) {
+							tasknotesLogger.error("Failed to rename a pasted task image:", {
+								category: "persistence",
+								operation: "rename-pasted-task-image",
+								error,
+							});
+							return updated;
+						}
+					});
 					if (receipt.task) updatedTask = receipt.task;
 					if (receipt.undo) undo.push(receipt.undo);
 				} catch (error) {
@@ -369,7 +386,7 @@ export class TaskEditModal extends TaskModal {
 				}
 				this.task = updatedTask;
 				if (Object.prototype.hasOwnProperty.call(changes, "details")) {
-					const updatedDetails = stringifyUnknown(
+					const updatedDetails = updatedTask.details ?? stringifyUnknown(
 						(changes as Record<string, unknown>).details
 					);
 					this.form.values.details = updatedDetails;
@@ -632,7 +649,10 @@ export class TaskEditModal extends TaskModal {
 
 			const subtasks =
 				await this.plugin.projectSubtasksService.getTasksLinkedToProject(taskFile);
-			const sortedSubtasks = this.plugin.projectSubtasksService.sortTasks([...subtasks]);
+			const sortedSubtasks = await this.plugin.projectSubtasksService.sortTasksByRelationshipsView(
+				taskFile,
+				subtasks
+			);
 			this.selectedSubtaskFiles = [];
 			this.initialSubtaskFiles = [];
 

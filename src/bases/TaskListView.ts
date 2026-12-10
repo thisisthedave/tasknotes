@@ -1,3 +1,4 @@
+import { vaultDate } from "../utils/vaultTime";
 import {
 	collectTaskListStickyHeaderIndices,
 	updateTaskListStickyHeader,
@@ -206,7 +207,7 @@ export class TaskListView extends BasesViewBase {
 	private taskInfoCache = new Map<string, TaskInfo>();
 	private readonly cardActions: TaskListCardActions;
 	private clickTimeouts = new Map<string, number>();
-	private currentTargetDate = createUTCDateFromLocalCalendarDate(new Date());
+	private currentTargetDate = createUTCDateFromLocalCalendarDate(vaultDate());
 	private containerListenersRegistered = false;
 	private virtualScroller: VirtualScroller<TaskListVirtualItem> | null = null; // Can render TaskInfo or group headers
 	private useVirtualScrolling = false;
@@ -474,6 +475,16 @@ export class TaskListView extends BasesViewBase {
 				expandedRelationshipFilterModeValue
 			);
 			this.hideTopLevelSubtasks = get("hideTopLevelSubtasks") === true;
+			const propertyLayout = get("propertyLayout");
+			const sameLine = propertyLayout === "same-line";
+			// Give wrapped properties the full row in embeds, where the note can limit the width.
+			const wrapInEmbed = this.plugin.settings.wrapTaskCardProperties === true &&
+				this.containerEl.closest(".bases-embed") !== null;
+			this.rootElement?.classList.toggle(
+				"tn-tasknotesTaskList--properties-new-line",
+				propertyLayout === "new-line" || (!sameLine && wrapInEmbed)
+			);
+			this.rootElement?.classList.toggle("tn-tasknotesTaskList--properties-same-line", sameLine);
 			// Mark config as successfully loaded
 			this.configLoaded = true;
 		} catch (e) {
@@ -3345,7 +3356,7 @@ export class TaskListView extends BasesViewBase {
 		// Note: taskNotes are already sorted by Bases according to sort configuration
 		// No manual sorting needed - Bases provides pre-sorted data
 
-		const targetDate = createUTCDateFromLocalCalendarDate(new Date());
+		const targetDate = createUTCDateFromLocalCalendarDate(vaultDate());
 		this.currentTargetDate = targetDate;
 
 		const cardOptions = this.getCardOptions(targetDate);
@@ -3546,7 +3557,7 @@ export class TaskListView extends BasesViewBase {
 			return;
 		}
 
-		const targetDate = createUTCDateFromLocalCalendarDate(new Date());
+		const targetDate = createUTCDateFromLocalCalendarDate(vaultDate());
 		this.currentTargetDate = targetDate;
 		const cardOptions = this.getCardOptions(targetDate);
 
@@ -3643,7 +3654,7 @@ export class TaskListView extends BasesViewBase {
 			return;
 		}
 
-		const targetDate = createUTCDateFromLocalCalendarDate(new Date());
+		const targetDate = createUTCDateFromLocalCalendarDate(vaultDate());
 		this.currentTargetDate = targetDate;
 		const cardOptions = this.getCardOptions(targetDate);
 		this.applyGroupingSnapshot(this.createGroupedHierarchySnapshot(groups, renderTasks));

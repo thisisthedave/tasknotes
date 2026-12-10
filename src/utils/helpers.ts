@@ -1,3 +1,4 @@
+import { getConfiguredVaultTimeZone, vaultDate } from "./vaultTime";
 import { taskInfoTitle } from "../i18n/taskInfoTitle";
 import { uiDuration } from "../i18n/formatters";
 import { uiData } from "../i18n/dataText";
@@ -238,7 +239,7 @@ export function calculateDefaultDate(
 		return "";
 	}
 
-	const today = new Date();
+	const today = vaultDate();
 	let targetDate: Date;
 
 	switch (defaultOption) {
@@ -246,12 +247,12 @@ export function calculateDefaultDate(
 			targetDate = today;
 			break;
 		case "tomorrow":
-			targetDate = new Date(today);
+			targetDate = vaultDate(today);
 			// Use local date methods for consistent date arithmetic
 			targetDate.setDate(today.getDate() + 1);
 			break;
 		case "next-week":
-			targetDate = new Date(today);
+			targetDate = vaultDate(today);
 			// Use local date methods for consistent date arithmetic
 			targetDate.setDate(today.getDate() + 7);
 			break;
@@ -568,7 +569,8 @@ export function extractNoteInfo(
 
 	// If no creation date in frontmatter, use file creation time
 	if (!createdDate && file) {
-		createdDate = format(new Date(file.stat.ctime), "yyyy-MM-dd'T'HH:mm:ss");
+		const created = new Date(file.stat.ctime);
+		createdDate = getConfiguredVaultTimeZone() ? created.toISOString() : format(created, "yyyy-MM-dd'T'HH:mm:ss");
 	}
 
 	// Normalize date format for consistent comparison
@@ -620,6 +622,14 @@ function getNextDateString(date: string): string {
 	return format(nextDate, "yyyy-MM-dd");
 }
 
+/** A timeblock lives on one daily note and may end at the following midnight. */
+export function isValidTimeblockRange(startTime: string, endTime: string): boolean {
+	const start = parseTimeBlockMinutes(startTime);
+	const end = parseTimeBlockMinutes(endTime, true);
+	if (start === null || end === null) return false;
+	return end > start || (endTime === "00:00" && start > 0);
+}
+
 export function validateTimeBlock(timeblock: unknown): timeblock is TimeBlock {
 	if (!timeblock || typeof timeblock !== "object") {
 		return false;
@@ -643,18 +653,7 @@ export function validateTimeBlock(timeblock: unknown): timeblock is TimeBlock {
 		return false;
 	}
 
-	const startMinutes = parseTimeBlockMinutes(block.startTime);
-	const parsedEndMinutes = parseTimeBlockMinutes(block.endTime, true);
-	if (startMinutes === null || parsedEndMinutes === null) {
-		return false;
-	}
-
-	const endMinutes =
-		block.endTime === "00:00" && startMinutes > 0 ? MINUTES_PER_DAY : parsedEndMinutes;
-
-	if (endMinutes <= startMinutes) {
-		return false;
-	}
+	if (!isValidTimeblockRange(block.startTime, block.endTime)) return false;
 
 	// Optional fields validation
 	if (block.attachments && !Array.isArray(block.attachments)) {
@@ -733,13 +732,7 @@ export function timeblockToCalendarEvent(
 	// Create datetime strings that FullCalendar interprets consistently
 	// Using date-only format ensures the timeblock appears on the correct day
 	const startDateTime = `${date}T${timeblock.startTime}:00`;
-	const startMinutes = parseTimeBlockMinutes(timeblock.startTime);
-	const endsAtNextMidnight =
-		timeblock.endTime === "24:00" ||
-		(timeblock.endTime === "00:00" && startMinutes !== null && startMinutes > 0);
-	const endDateTime = endsAtNextMidnight
-		? `${getNextDateString(date)}T00:00:00`
-		: `${date}T${timeblock.endTime}:00`;
+	const endDateTime = getTimeblockEndDateTime(timeblock, date);
 	const eventColor = normalizeThemeColor(timeblock.color || defaultColor, "#6366f1");
 
 	return {
@@ -761,6 +754,17 @@ export function timeblockToCalendarEvent(
 			attachments: timeblock.attachments || [],
 		},
 	};
+}
+
+/** Resolves end-of-day times to the following local midnight. */
+export function getTimeblockEndDateTime(timeblock: TimeBlock, date: string): string {
+	const startMinutes = parseTimeBlockMinutes(timeblock.startTime);
+	const endsAtNextMidnight =
+		timeblock.endTime === "24:00" ||
+		(timeblock.endTime === "00:00" && startMinutes !== null && startMinutes > 0);
+	return endsAtNextMidnight
+		? `${getNextDateString(date)}T00:00:00`
+		: `${date}T${timeblock.endTime}:00`;
 }
 
 /**

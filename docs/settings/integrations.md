@@ -72,7 +72,7 @@ Google Calendar can be connected with **Sign in with Google**, which needs no se
 
 ### Google Calendar
 
-**Sign in with Google** opens Google's sign-in page in your browser, then asks for the code the browser shows. Once signed in, the page shows **Calendars shown** (up to five), **Refresh calendar events**, **Sign out on this device**, and **Access and account**, where you can disconnect Google Calendar on every device or delete your calendar service account. Events are read through the TaskNotes Calendar service and are not saved in your vault. See [Sign in with Google](../calendar-setup.md#sign-in-with-google).
+**Sign in with Google** opens Google's sign-in page in your browser, then asks for the code the browser shows. Once signed in, the page shows **Calendars shown** (up to ten), **Refresh calendar events**, **Sign out on this device**, and **Access and account**, where you can disconnect Google Calendar on every device or delete your calendar service account. Events are read through the TaskNotes Calendar service and are not saved in your vault. See [Sign in with Google](../calendar-setup.md#sign-in-with-google).
 
 **Advanced: use your own Google Cloud project** holds the settings for OAuth credentials from a Google Cloud project you create. Exporting tasks and timeblocks to Google Calendar works only with this connection, not with Sign in with Google. Until it is connected, both export pages say so. Only one of the two connections can be in use at a time.
 
@@ -115,6 +115,8 @@ ICS settings define how subscribed calendar events are represented in your vault
 ## Automatic ICS export
 
 Automatic export keeps an ICS feed of your tasks updated on a schedule. Configure whether it is enabled, where the file is written (vault-relative path), the refresh interval, and use **Export now** for immediate output.
+
+Enable **Disable automatic export on mobile** when you sync TaskNotes settings between desktop and mobile but want only desktop devices to write the ICS file. Scheduled exports are skipped on Obsidian Mobile; **Export now** still works there, and desktop exports are unchanged.
 
 In ICS downloads and feeds, a task with a due date but no scheduled date becomes an all-day event on its due date, or a one-hour event starting at its due time. This does not change Google, Outlook or Yahoo calendar links.
 

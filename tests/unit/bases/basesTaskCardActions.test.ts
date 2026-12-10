@@ -153,10 +153,16 @@ describe("executeBasesTaskCardAction", () => {
 
 	it("toggles archive only when all resolved targets share the same state", async () => {
 		const tasks = [task("first.md"), task("second.md")];
-		const toggleArchive = jest.fn().mockResolvedValue(undefined);
+		const toggleArchive = jest.fn().mockResolvedValue(null);
 		const context = createContext(tasks, {
 			plugin: {
 				cacheManager: { getTaskInfo: jest.fn(async (path: string) => tasks.find((t) => t.path === path)) },
+				app: {
+					vault: {
+						getAbstractFileByPath: (path: string) => Object.assign(Object.create(TFile.prototype), { path }),
+						read: jest.fn(async () => ""),
+					},
+				},
 				taskService: { toggleArchive },
 			} as any,
 		});

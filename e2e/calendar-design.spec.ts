@@ -242,11 +242,10 @@ test('public view buttons share kit styles across themes and narrow panes', asyn
         if (mode === 'week') {
           const event = calendar.locator('.tnc-item[data-task-path] .tn-calendar-event-title').first();
           await expect(event).toBeVisible();
-          const style = await calendar.locator('.tnc-item[data-task-path]').first().evaluate(element => {
+          await expect.poll(() => calendar.locator('.tnc-item[data-task-path]').first().evaluate(element => {
             const css = getComputedStyle(element);
             return { left: css.borderLeftWidth, top: css.borderTopWidth };
-          });
-          expect(style).toEqual({ left: '3px', top: '1px' });
+          })).toEqual({ left: '3px', top: '1px' });
           await expect(calendar.locator('.tnc-item[data-event-type="timeblock"]').first()).toBeVisible();
           await expect(calendar.locator('.tnc-item[data-event-type="due"]').first()).toHaveAttribute('aria-label', /^Deadline:/);
           if (width === 1180) {
@@ -441,7 +440,7 @@ test('empty agendas remain legible at desktop and narrow widths', async () => {
       await setObsidianViewport(page, { width, height: 800 });
       await page.evaluate(width => document.body.classList.toggle('is-mobile', width === 400), width);
       await expect(page.locator('.workspace-leaf.mod-active .tnc-list-empty')).toContainText('No tasks match this view.');
-      await expect(page.locator('.workspace-leaf.mod-active .tnc-list-empty').getByRole('button', { name: /New/ })).toBeVisible();
+      await expect(page.locator('.workspace-leaf.mod-active .bases-toolbar').getByRole('button', { name: 'New', exact: true })).toBeVisible();
       const root = page.locator('.workspace-leaf.mod-active .advanced-calendar-view');
       await root.focus();
       await page.keyboard.press('c');

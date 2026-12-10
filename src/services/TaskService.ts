@@ -1,3 +1,4 @@
+import { vaultDate } from "../utils/vaultTime";
 import { displayError } from "../i18n/runtime";
 import { uiText } from "../i18n/runtime";
 import { msg } from "@lingui/core/macro";
@@ -42,6 +43,7 @@ import {
 } from "../utils/dateUtils";
 import {
 	addDTSTARTToRecurrenceRule,
+	getFiniteRecurringInstanceCount,
 	getNextUncompletedOccurrence,
 	updateToNextScheduledOccurrence,
 } from "../core/recurrence";
@@ -82,6 +84,8 @@ import {
 	buildRecurringTaskCompletePlan,
 	buildRecurringTaskSkippedPlan,
 	getRecurringTaskActionDate,
+	type RecurringSeriesEndStatuses,
+	resolveRecurringInstanceDate,
 } from "./task-service/taskRecurringPlanning";
 import {
 	applyGoogleCalendarRecurringExceptionCleanup,
@@ -285,7 +289,7 @@ export class TaskService {
 	private processFolderTemplate(
 		folderTemplate: string,
 		taskData?: TaskCreationData,
-		date: Date = new Date(),
+		date: Date = vaultDate(),
 		currentNote?: FolderTemplateOptions["currentNote"]
 	): string {
 		// Convert TaskCreationData to TaskTemplateData
@@ -617,6 +621,7 @@ export class TaskService {
 		timezone: string,
 		options: {
 			now?: string;
+			resizeFromStart?: boolean;
 			confirmClearInstances?: (cleared: { complete: string[]; skipped: string[] }) => Promise<boolean>;
 		} = {}
 	): Promise<TaskInfo | null> {
@@ -624,16 +629,23 @@ export class TaskService {
 		if (!(file instanceof TFile)) throw new Error(`Cannot find task file: ${task.path}`);
 		const freshTask = await this.plugin.cacheManager.getTaskInfo(task.path);
 		if (!freshTask) throw new Error(`Cannot read task: ${task.path}`);
-		const plan = planCalendarEdit({
+		const input = {
 			task: freshTask, entry, change, timezone,
 			now: options.now ?? getCurrentTimestamp(),
 			fieldMapping: this.plugin.fieldMapper.getMapping(),
-		});
-		if ((plan.clearedInstances.complete.length || plan.clearedInstances.skipped.length)
+		};
+		// Reuse the model's scheduling rules and duration rules in one note write.
+		// Time entries already save both timestamps in their resize plan.
+		const move = options.resizeFromStart && entry.type !== "timeEntry"
+			? planCalendarEdit({ ...input, change: { ...change, kind: "drop" } })
+			: null;
+		const plan = planCalendarEdit({ ...input, task: move?.updatedTask ?? freshTask });
+		const cleared = move?.clearedInstances ?? plan.clearedInstances;
+		if ((cleared.complete.length || cleared.skipped.length)
 			&& options.confirmClearInstances
-			&& !await options.confirmClearInstances(plan.clearedInstances)) return null;
+			&& !await options.confirmClearInstances(cleared)) return null;
 		await processVaultFrontMatter(this.plugin.app, file, (frontmatter) => {
-			for (const operation of plan.frontmatterPatch) {
+			for (const operation of [...(move?.frontmatterPatch ?? []), ...plan.frontmatterPatch]) {
 				if (operation.op === "delete") delete frontmatter[operation.field];
 				else frontmatter[operation.field] = operation.value;
 			}
@@ -707,8 +719,12 @@ export class TaskService {
 				clearRecurringMoveAfterSeriesChange(freshTask, updatePlan.updatedTask);
 			}
 
-			// Reschedule reactivates the timeline: drop instances on/after the new date
-			// (kept as YYYY-MM-DD, so a lexicographic compare is chronological).
+			// Completion-anchored moves re-anchor the timeline and clear recorded instances
+			// on or after the new date (YYYY-MM-DD lexicographic order is chronological).
+			// Scheduled-anchored moves preserve other occurrences' history when the moved
+			// occurrence keeps its rule identity in `recurrence_original_date`; only an
+			// unmarked occurrence (such as a Google-synced or legacy off-pattern note)
+			// clears a recorded landing day.
 			let rescheduleClearedOccurrence = false;
 			if (
 				property === "scheduled" &&
@@ -720,32 +736,42 @@ export class TaskService {
 				const previousScheduledDateStr = getDatePart(freshTask.scheduled);
 				const scheduledDateStr = getDatePart(updatePlan.normalizedValue);
 				const scheduledDateChanged = previousScheduledDateStr !== scheduledDateStr;
-				const completeInstances = freshTask.complete_instances ?? [];
-				const skippedInstances = freshTask.skipped_instances ?? [];
-				const removedComplete = completeInstances.filter((d) => d >= scheduledDateStr);
-				const removedSkipped = skippedInstances.filter((d) => d >= scheduledDateStr);
-				if (
-					scheduledDateChanged &&
-					(removedComplete.length > 0 || removedSkipped.length > 0)
-				) {
-					// Give the caller a chance to confirm the destructive clear before
-					// anything is written; a false result aborts the whole reschedule.
-					if (options.confirmClearInstances) {
-						const proceed = await options.confirmClearInstances({
-							complete: removedComplete,
-							skipped: removedSkipped,
-						});
-						if (!proceed) {
-							return freshTask;
+				const isCompletionAnchored =
+					(freshTask.recurrence_anchor || "scheduled") === "completion";
+				const hasMoveIdentity = Boolean(
+					updatePlan.updatedTask.recurrence_original_date ||
+						getRecurringMoveOriginalDate(freshTask) === scheduledDateStr
+				);
+				const shouldClear = isCompletionAnchored
+					? (d: string) => d >= scheduledDateStr
+					: !hasMoveIdentity
+						? (d: string) => d === scheduledDateStr
+						: null;
+				if (scheduledDateChanged && shouldClear) {
+					const completeInstances = freshTask.complete_instances ?? [];
+					const skippedInstances = freshTask.skipped_instances ?? [];
+					const removedComplete = completeInstances.filter(shouldClear);
+					const removedSkipped = skippedInstances.filter(shouldClear);
+					if (removedComplete.length > 0 || removedSkipped.length > 0) {
+						// Give the caller a chance to confirm the destructive clear before
+						// anything is written; a false result aborts the whole reschedule.
+						if (options.confirmClearInstances) {
+							const proceed = await options.confirmClearInstances({
+								complete: removedComplete,
+								skipped: removedSkipped,
+							});
+							if (!proceed) {
+								return freshTask;
+							}
 						}
+						rescheduleClearedOccurrence = true;
+						updatePlan.updatedTask.complete_instances = completeInstances.filter(
+							(d) => !shouldClear(d)
+						);
+						updatePlan.updatedTask.skipped_instances = skippedInstances.filter(
+							(d) => !shouldClear(d)
+						);
 					}
-					rescheduleClearedOccurrence = true;
-					updatePlan.updatedTask.complete_instances = completeInstances.filter(
-						(d) => d < scheduledDateStr
-					);
-					updatePlan.updatedTask.skipped_instances = skippedInstances.filter(
-						(d) => d < scheduledDateStr
-					);
 				}
 			}
 
@@ -1099,6 +1125,10 @@ export class TaskService {
 			return onRecurringParentUpdated
 				? this.toggleStatus(existingOccurrence, onRecurringParentUpdated)
 				: this.toggleStatus(existingOccurrence);
+		}
+
+		if (!this.hasRecurringInstanceAt(freshTask, targetDate)) {
+			return freshTask;
 		}
 
 		const completeInstances = Array.isArray(freshTask.complete_instances)
@@ -2102,8 +2132,64 @@ export class TaskService {
 			: statusManager.getConfiguredStatusAfterCompletion();
 	}
 
+	/** Only a COUNT or UNTIL series can end. */
+	private getSeriesEndStatuses(task: TaskInfo): RecurringSeriesEndStatuses | undefined {
+		if (getFiniteRecurringInstanceCount(task) === null) return undefined;
+		const { statusManager, settings } = this.plugin;
+		const completedStatus = statusManager.getCompletedStatuses()[0];
+		if (!completedStatus) return undefined;
+		return {
+			completedStatus,
+			reopenedStatus:
+				statusManager.getConfiguredStatusAfterCompletion() ??
+				settings.defaultTaskStatus ??
+				"open",
+			isCompletedStatus: (status) => statusManager.isCompletedStatus(status ?? ""),
+		};
+	}
+
+	/** A bounded series that ends or reopens changes status; apply that status's auto-archive. */
+	private async applySeriesEndAutoArchive(original: TaskInfo, updated: TaskInfo): Promise<void> {
+		if (!this.autoArchiveService || updated.status === original.status) return;
+		try {
+			const statusConfig = this.plugin.statusManager.getStatusConfig(updated.status ?? "");
+			if (statusConfig?.autoArchive) {
+				await this.autoArchiveService.scheduleAutoArchive(updated, statusConfig);
+			} else {
+				await this.autoArchiveService.cancelAutoArchive(updated.path);
+			}
+		} catch (error) {
+			tasknotesLogger.warn("Failed to handle auto-archive for ended recurring series:", {
+				category: "validation",
+				operation: "handle-auto-archive-ended-recurring-series",
+				error: error,
+			});
+		}
+	}
+
 	private getRecurringTaskActionDate(task: TaskInfo, date?: Date): Date {
 		return getRecurringTaskActionDate(task, date);
+	}
+
+	/**
+	 * Completing or skipping records a date in the series. When the rule has no
+	 * occurrence for the requested date (for example after the series has ended),
+	 * tell the user instead of recording a date outside the rule.
+	 */
+	private hasRecurringInstanceAt(task: TaskInfo, targetDate: Date): boolean {
+		if (resolveRecurringInstanceDate(task, targetDate) !== null) {
+			return true;
+		}
+		publishUserNotice(
+			this.plugin.emitter,
+			this.translate(
+				msg({
+					message: "This recurring task has no occurrence to update on that date",
+					context: "services.task.notices.noRecurringOccurrence",
+				})
+			)
+		);
+		return false;
 	}
 
 	/**
@@ -2201,12 +2287,18 @@ export class TaskService {
 			throw new Error("Task is not recurring");
 		}
 
+		const actionDate = this.getRecurringTaskActionDate(freshTask, date);
+		if (!this.hasRecurringInstanceAt(freshTask, actionDate)) {
+			return freshTask;
+		}
+
 		const recurringPlan = buildRecurringTaskCompletePlan({
 			freshTask,
-			targetDate: this.getRecurringTaskActionDate(freshTask, date),
+			targetDate: actionDate,
 			currentTimestamp: getCurrentTimestamp(),
 			maintainDueDateOffsetInRecurring: this.plugin.settings.maintainDueDateOffsetInRecurring,
 			statusAfterOccurrence: this.getStatusAfterOccurrence(freshTask),
+			seriesEndStatuses: this.getSeriesEndStatuses(freshTask),
 		});
 		const { updatedTask, dateStr, newComplete, targetDate } = recurringPlan;
 		const resetCompletedParentStatus = options.repairCompletedParentStatus && (
@@ -2299,6 +2391,8 @@ export class TaskService {
 			updatedTask: updatedTask,
 		});
 
+		await this.applySeriesEndAutoArchive(freshTask, updatedTask);
+
 		// Step 5: Trigger webhook for recurring task completion
 		if (newComplete && this.webhookNotifier) {
 			try {
@@ -2363,12 +2457,18 @@ export class TaskService {
 			throw new Error("Task is not recurring");
 		}
 
+		const actionDate = this.getRecurringTaskActionDate(freshTask, date);
+		if (!this.hasRecurringInstanceAt(freshTask, actionDate)) {
+			return freshTask;
+		}
+
 		const recurringPlan = buildRecurringTaskSkippedPlan({
 			freshTask,
-			targetDate: this.getRecurringTaskActionDate(freshTask, date),
+			targetDate: actionDate,
 			currentTimestamp: getCurrentTimestamp(),
 			maintainDueDateOffsetInRecurring: this.plugin.settings.maintainDueDateOffsetInRecurring,
 			statusAfterOccurrence: this.getStatusAfterOccurrence(freshTask),
+			seriesEndStatuses: this.getSeriesEndStatuses(freshTask),
 		});
 		const { updatedTask, dateStr, newSkipped, targetDate } = recurringPlan;
 
@@ -2421,6 +2521,8 @@ export class TaskService {
 			originalTask: freshTask,
 			updatedTask: updatedTask,
 		});
+
+		await this.applySeriesEndAutoArchive(freshTask, updatedTask);
 
 		// Step 6: Trigger webhook for skipped instance
 		if (newSkipped && this.webhookNotifier) {

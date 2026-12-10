@@ -7,15 +7,44 @@ import YAML from "yaml";
 
 import { DEFAULT_SETTINGS } from "../../../src/settings/defaults";
 import {
+	applyAppSettingsToPluginSettings,
 	applyCanonicalTaskTypeToSettings,
 	buildTaskNotesModelConfig,
 	mergeCanonicalTaskTypeDocument,
 	parseMdbaseTaskTypeDocument,
 	portableSettingsFingerprint,
 	validateCanonicalTaskType,
+	withCurrentTaskNotesContract,
 } from "../../../src/services/mdbaseCanonicalConfig";
 
 describe("canonical mdbase TaskNotes configuration", () => {
+	it("reconciles entries by ID, taking canonical ordering and removing omitted values", () => {
+		const settings = clone(DEFAULT_SETTINGS);
+		const status = settings.customStatuses.find((entry) => entry.id === "open")!;
+		const priority = settings.customPriorities.find((entry) => entry.id === "normal")!;
+		status.icon = "circle";
+		priority.icon = "arrow-up";
+		const config = buildTaskNotesModelConfig(settings);
+		config.statuses = [
+			{ ...status, icon: "circle-help", order: 0, label: "Ready" },
+			{ ...config.statuses.find((entry) => entry.id === "done")!, order: 1 },
+		];
+		config.priorities = [{ ...priority, icon: "arrow-down", label: "Medium" }];
+		const resources = buildTaskNotesMdbaseResources({ modelConfig: config });
+		applyCanonicalTaskTypeToSettings(settings, resources.type);
+
+		expect(settings.customStatuses.map(({ id }) => id)).toEqual(["open", "done"]);
+		expect(settings.customStatuses[0]).toBe(status);
+		expect(settings.customPriorities[0]).toBe(priority);
+		expect(status).toMatchObject({ label: "Ready", icon: "circle-help", order: 0 });
+		expect(priority).toMatchObject({ label: "Medium", icon: "arrow-down" });
+
+		status.nextStatus = "done";
+		applyAppSettingsToPluginSettings(settings, resources.appSettings);
+		expect(settings.customStatuses[0]).toBe(status);
+		expect(status).not.toHaveProperty("nextStatus");
+	});
+
 	it("applies the portable task contract to effective TaskNotes settings", () => {
 		const settings = clone(DEFAULT_SETTINGS);
 		const resources = buildTaskNotesMdbaseResources({
@@ -128,7 +157,7 @@ describe("canonical mdbase TaskNotes configuration", () => {
 		const before = [...(schema.value.properties.status.enum ?? [])];
 		schema.value.properties.status.enum = [...before, "blocked"];
 
-		expect(validateCanonicalTaskType(type)).toEqual({ valid: true });
+		expect(validateCanonicalTaskType(withCurrentTaskNotesContract(type).type)).toEqual({ valid: true });
 		applyCanonicalTaskTypeToSettings(settings, type);
 		expect(settings.customStatuses.map((status) => status.value)).toEqual([...before, "blocked"]);
 
@@ -152,7 +181,7 @@ describe("canonical mdbase TaskNotes configuration", () => {
 		schema.value.properties.status.enum = ["open", "done"];
 		const settings = clone(DEFAULT_SETTINGS);
 
-		expect(validateCanonicalTaskType(type)).toEqual({ valid: true });
+		expect(validateCanonicalTaskType(withCurrentTaskNotesContract(type).type)).toEqual({ valid: true });
 		applyCanonicalTaskTypeToSettings(settings, type);
 		expect(settings.customStatuses.map((status) => status.value)).toEqual(before);
 	});
@@ -170,7 +199,7 @@ describe("canonical mdbase TaskNotes configuration", () => {
 		binding.status.completed_values = [...binding.status.values];
 		binding.status.definitions.forEach((definition) => (definition.is_completed = true));
 
-		expect(validateCanonicalTaskType(type)).toEqual({
+		expect(validateCanonicalTaskType(withCurrentTaskNotesContract(type).type)).toEqual({
 			valid: false,
 			issues: expect.arrayContaining(["status.values contradicts schema enum for status"]),
 		});
@@ -182,7 +211,7 @@ describe("canonical mdbase TaskNotes configuration", () => {
 		const taskImplementation = implementation(type);
 		delete (taskImplementation.binding as Record<string, unknown>).status;
 
-		expect(validateCanonicalTaskType(type)).toEqual({
+		expect(validateCanonicalTaskType(withCurrentTaskNotesContract(type).type)).toEqual({
 			valid: false,
 			issues: expect.arrayContaining([
 				"the TaskNotes implementation binding.status must be an object",
@@ -220,7 +249,7 @@ describe("canonical mdbase TaskNotes configuration", () => {
 				kind: { eq: "task" },
 			},
 		});
-		expect(validateCanonicalTaskType(parsed.type)).toEqual({ valid: true });
+		expect(validateCanonicalTaskType(withCurrentTaskNotesContract(parsed.type).type)).toEqual({ valid: true });
 	});
 
 	it("updates managed fields while preserving unknown extensions and user body text", () => {
@@ -304,6 +333,7 @@ describe("canonical mdbase TaskNotes configuration", () => {
 		settings.taskFilenameFormat = "zettel";
 		// v4 saved keys with surrounding whitespace; the type stores them trimmed.
 		settings.userFields = [{ id: "effort-id", displayName: "Effort level", key: " effort ", type: "number" }];
+		const field = settings.userFields[0];
 		const modelConfig = buildTaskNotesModelConfig(settings);
 		modelConfig.userFields = modelConfig.userFields.map((field) => ({ ...field, key: field.key.trim() }));
 		const resources = buildTaskNotesMdbaseResources({
@@ -315,6 +345,7 @@ describe("canonical mdbase TaskNotes configuration", () => {
 		applyCanonicalTaskTypeToSettings(settings, resources.type);
 
 		expect(settings.taskFilenameFormat).toBe("zettel");
+		expect(settings.userFields[0]).toBe(field);
 		expect(settings.userFields).toEqual([
 			expect.objectContaining({ id: "effort-id", displayName: "Effort level", key: "effort" }),
 		]);
@@ -348,6 +379,82 @@ describe("canonical mdbase TaskNotes configuration", () => {
 		delete (elsewhere.schema as { value: { properties: Record<string, { title?: string }> } }).value.properties.effort.title;
 		applyCanonicalTaskTypeToSettings(settings, elsewhere);
 		expect(settings.userFields[0].displayName).toBe("Size");
+	});
+
+	it("drops old mapped core property names from schema.value.required across single and repeated renames", () => {
+		const settings = clone(DEFAULT_SETTINGS);
+		const generate = () =>
+			buildTaskNotesMdbaseResources({ modelConfig: buildTaskNotesModelConfig(settings) });
+
+		const initial = generate();
+		settings.fieldMapping.dateCreated = "created";
+		const afterFirstRename = mergeCanonicalTaskTypeDocument(initial.typeDocument, generate());
+		const firstSchema = (parseMdbaseTaskTypeDocument(afterFirstRename).type.schema as {
+			value: { required?: string[]; properties: Record<string, unknown> };
+		}).value;
+		expect(firstSchema.required).toEqual(["status", "created"]);
+		expect(firstSchema.properties).not.toHaveProperty("dateCreated");
+
+		settings.fieldMapping.dateCreated = "createdOn";
+		const afterSecondRename = mergeCanonicalTaskTypeDocument(afterFirstRename, generate());
+		const secondSchema = (parseMdbaseTaskTypeDocument(afterSecondRename).type.schema as {
+			value: { required?: string[]; properties: Record<string, unknown> };
+		}).value;
+		expect(secondSchema.required).toEqual(["status", "createdOn"]);
+		expect(secondSchema.properties).not.toHaveProperty("dateCreated");
+		expect(secondSchema.properties).not.toHaveProperty("created");
+
+		settings.fieldMapping.status = "task_status";
+		const afterStatusRename = mergeCanonicalTaskTypeDocument(afterSecondRename, generate());
+		const statusSchema = (parseMdbaseTaskTypeDocument(afterStatusRename).type.schema as {
+			value: { required?: string[]; properties: Record<string, unknown> };
+		}).value;
+		expect(statusSchema.required).toEqual(["task_status", "createdOn"]);
+		expect(statusSchema.properties).not.toHaveProperty("status");
+	});
+
+	it("keeps custom required properties while dropping stale managed and already-polluted entries", () => {
+		const settings = clone(DEFAULT_SETTINGS);
+		settings.fieldMapping.dateCreated = "createdOn";
+		settings.userFields = [{ id: "effort", displayName: "Effort", key: "effort", type: "number" }];
+		const base = buildTaskNotesMdbaseResources({
+			modelConfig: buildTaskNotesModelConfig(settings),
+		});
+		const polluted = clone(base.type);
+		const schema = polluted.schema as {
+			value: { required: string[]; properties: Record<string, unknown> };
+		};
+		schema.value.properties.owner = {
+			type: "object",
+			properties: { name: { type: "string" } },
+		};
+		schema.value.required = [
+			"dateCreated",
+			"status",
+			"created",
+			"createdOn",
+			"due",
+			"effort",
+			"owner",
+		];
+
+		// Remove the managed user field and rename due -> deadline; owner stays.
+		settings.fieldMapping.due = "deadline";
+		settings.userFields = [];
+		const merged = parseMdbaseTaskTypeDocument(
+			mergeCanonicalTaskTypeDocument(
+				`---\n${initialDocumentYaml(polluted)}---\n`,
+				buildTaskNotesMdbaseResources({ modelConfig: buildTaskNotesModelConfig(settings) })
+			)
+		).type;
+		const mergedSchema = (merged.schema as {
+			value: { required?: string[]; properties: Record<string, unknown> };
+		}).value;
+
+		expect(mergedSchema.required).toEqual(["status", "createdOn", "owner"]);
+		expect(mergedSchema.properties).toHaveProperty("owner");
+		expect(mergedSchema.properties).not.toHaveProperty("effort");
+		expect(mergedSchema.properties).not.toHaveProperty("due");
 	});
 
 });

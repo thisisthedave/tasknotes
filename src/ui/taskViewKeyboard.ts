@@ -1,3 +1,4 @@
+import { vaultDate } from "../utils/vaultTime";
 import { msg } from "@lingui/core/macro";
 import { Scope, Notice, setIcon } from "obsidian";
 import type TaskNotesPlugin from "../main";
@@ -7,7 +8,7 @@ import { TaskActionPaletteModal, type TaskAction } from "../modals/TaskActionPal
 import { openPopover } from "./kit/popover";
 import { isContextMenuHandlingKeyEvent } from "../components/ContextMenuCoordinator";
 import { resolveTaskListKeyboardAction } from "../bases/taskListKeyboardActions";
-import { renderKeyHint } from "./kit/keyHint";
+import { renderKeyHint, resolveShortcutKey } from "./kit/keyHint";
 import {
 	archiveTasksWithUndo,
 	openTaskPropertyPicker,
@@ -82,6 +83,7 @@ export function installTaskViewKeyboard(options: TaskViewKeyboardOptions): () =>
 	let paintedCard: HTMLElement | undefined;
 	let highlightTimer: number | undefined;
 	let arrivalPath: string | undefined;
+	let pendingArrivalReveal = false;
 	let revealFrame: number | undefined;
 	let visibilityFrame: number | undefined;
 	let pending = false;
@@ -159,6 +161,10 @@ export function installTaskViewKeyboard(options: TaskViewKeyboardOptions): () =>
 		root.querySelectorAll(".tn-task-focused").forEach((card) =>
 			card.classList.remove("tn-task-focused")
 		);
+		// Consume the edit's reveal on the first paint. Later virtual mounts and unmounts
+		// can come from the user scrolling away from the edited card.
+		const revealArrival = pendingArrivalReveal && keyboardFocus && arrivalPath === focusedPath;
+		pendingArrivalReveal = false;
 		if (!focusedPath) return;
 		const card = cardFor(focusedPath);
 		if (card && focusedControl && !focusedControl.isConnected && root.ownerDocument.activeElement === root.ownerDocument.body) {
@@ -174,17 +180,20 @@ export function installTaskViewKeyboard(options: TaskViewKeyboardOptions): () =>
 			target.focus({ preventScroll: true });
 			if (root.ownerDocument.activeElement !== target) root.focus({ preventScroll: true });
 		}
-		if (arrivalPath === focusedPath && !card && revealFrame === undefined) {
-			revealFrame = root.ownerDocument.defaultView?.requestAnimationFrame(() => {
+		if (revealArrival && !card) {
+			const path = focusedPath;
+			const view = root.ownerDocument.defaultView;
+			if (revealFrame !== undefined) view?.cancelAnimationFrame(revealFrame);
+			revealFrame = view?.requestAnimationFrame(() => {
 				revealFrame = undefined;
-				if (focusedPath) options.reveal(focusedPath);
+				if (keyboardFocus && focusedPath === path && !cardFor(path)) options.reveal(path);
 			});
 		}
 		if (keyboardFocus) {
 			const active = root.ownerDocument.activeElement;
 			if (!active || active === card || !card?.contains(active)) card?.classList.add("tn-task-focused");
 			if (card && paintedCard && card !== paintedCard && paintedCard.dataset.taskPath === focusedPath) {
-				if (arrivalPath === focusedPath) {
+				if (revealArrival) {
 					reveal(focusedPath);
 				}
 				highlightArrival(card);
@@ -223,6 +232,7 @@ export function installTaskViewKeyboard(options: TaskViewKeyboardOptions): () =>
 		highlightTimer = undefined;
 		root.querySelectorAll(".tn-task-arrived").forEach((card) => card.classList.remove("tn-task-arrived"));
 		arrivalPath = focusedPath;
+		pendingArrivalReveal = keyboardFocus;
 	});
 	const pointer = (event: PointerEvent) => {
 		pointerFocus = true;
@@ -326,7 +336,7 @@ export function installTaskViewKeyboard(options: TaskViewKeyboardOptions): () =>
 			return { kind: "focus-action" as const, action };
 		}
 		if (event.altKey) return;
-		const key = event.key.toLowerCase();
+		const key = resolveShortcutKey(event);
 		const mod = event.metaKey || event.ctrlKey;
 		if (!mod && target.closest("button, a, [role=button]") && ["enter", " "].includes(key)) return;
 		if (mod && key !== "k" && key !== "a") return;
@@ -537,7 +547,7 @@ export function installTaskViewKeyboard(options: TaskViewKeyboardOptions): () =>
 			if (mod && key === "k") {
 				const targetDate = options.targetDate?.(actionPath) ?? (task.recurrence
 					? await plugin.taskService.resolveRecurringTaskActionDate(task)
-					: new Date());
+					: vaultDate());
 				new TaskActionPaletteModal(plugin.app, task, plugin, targetDate, (existing) => {
 					const properties: TaskAction[] = [
 						"status",
@@ -551,7 +561,7 @@ export function installTaskViewKeyboard(options: TaskViewKeyboardOptions): () =>
 						const property = value as TaskPickerProperty;
 						return {
 							id: `picker-${property}`,
-							title: taskPropertyLabel(property),
+							title: taskPropertyLabel(property, [task]),
 							description: "",
 							icon: "list",
 							category: "other",
@@ -630,7 +640,7 @@ export function installTaskViewKeyboard(options: TaskViewKeyboardOptions): () =>
 		pointerFocus = false;
 		const target = event.target as HTMLElement | null;
 		if (!target?.closest || !root.contains(target)) return;
-		if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k" ||
+		if (!(event.ctrlKey || event.metaKey) || event.altKey || resolveShortcutKey(event) !== "k" ||
 			target.closest("input, textarea, select, [contenteditable], .cm-editor")) return;
 		for (const element of [root, ...Array.from(root.querySelectorAll<HTMLElement>(".task-card"))]) {
 			(element as HTMLElement & { hoverPopover?: { hide(): void } }).hoverPopover?.hide();

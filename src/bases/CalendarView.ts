@@ -1,3 +1,4 @@
+import { createVaultDate, getConfiguredVaultTimeZone, getVaultTimeZone, parseVaultISO, vaultDate, vaultDay } from "../utils/vaultTime";
 import { captureTaskUndo } from "../ui/taskMutationUndo";
 import { showTaskUndo } from "../ui/taskPropertyPickers";
 import { displayError } from "../i18n/runtime";
@@ -12,6 +13,7 @@ import type { BasesEntry, BasesView, BasesViewFactory } from "obsidian";
 import { BasesViewBase } from "./BasesViewBase";
 import { installCalendarKeyboard } from "./calendarKeyboard";
 import { format } from "date-fns";
+import { appHasDailyNotesPluginLoaded } from "obsidian-daily-notes-interface";
 import { formatTime } from "../utils/dateUtils";
 import { EVENT_TASK_UPDATED, EVENT_TASK_DELETED, type TaskInfo } from "../types";
 import { identifyTaskNotesFromBasesData } from "./helpers";
@@ -40,10 +42,11 @@ import { buildCalendarBatchPreview, isCalendarBatchTarget, isCalendarSelectionTa
 import { installCalendarSwipe } from "./calendarSwipe";
 import { CalendarBatchPreview } from "./calendarBatchPreview";
 import { DEFAULT_TASK_CLICK_EXCLUDE_SELECTOR, openTaskNote } from "../utils/clickHandlers";
+import { attachDateClickHandler } from "../ui/taskCardProperties";
 import { CalendarTaskProjection, calendarEntryToEvent, calendarMaterializedOccurrences } from "./calendarModelEvents";
 import { handleCalendarEventClick, handleCalendarEventContextMenu, toMouseEvent, type CalendarMenuContext } from "./calendarMenus";
 import { Notice, Platform, TFile, setIcon, setTooltip } from "obsidian";
-import type { EventRef } from "obsidian";
+import type { EventRef, Events } from "obsidian";
 import { createUTCDateFromLocalCalendarDate } from "../utils/dateUtils";
 import {
 	resolveTaskListKeyboardAction,
@@ -73,6 +76,7 @@ import {
 	getCalendarConfigValue as getCalendarConfigValueFromSnapshot,
 } from "./calendarConfigSnapshot";
 import { buildCalendarPropertyEvent } from "./calendarPropertyEvents";
+import { filterListTopLevelSubtasks } from "./calendarListSubtasks";
 import { buildExternalCalendarEvents, buildLinkedGoogleEventPredicate, setProviderCalendarToggle } from "./calendarExternalEvents";
 import { acceptsExternalTaskDrop, getExternalTaskDropPath } from "./calendarExternalTaskDrop";
 import {
@@ -130,7 +134,7 @@ const CALENDAR_DATA_SIGNATURE_CHECK_INTERVAL_MS = 250;
 const CALENDAR_DATA_SIGNATURE_CHECK_MAX_MS = 2000;
 /** Device-local slot heights set by pinching, by the configured height they replace. */
 const PINCHED_SLOT_HEIGHTS_KEY = "tasknotes-calendar-pinched-slot-heights";
-import { applyBasesSortIndexesToCalendarEvents, filterAllDayEventsForCalendarView, getTaskNotesCalendarEventOrder, hasBasesCalendarSortConfig, isRecord, isTimeGridCalendarView, normalizeCalendarHeightMode, resolveEffectiveCalendarHeightMode, shouldHideCalendarTimeGrid, type CalendarHeightMode } from "./calendarViewLayout";
+import { applyBasesSortIndexesToCalendarEvents, calendarRangeIsLoaded, filterAllDayEventsForCalendarView, getTaskNotesCalendarEventOrder, hasBasesCalendarSortConfig, isRecord, isTimeGridCalendarView, normalizeCalendarHeightMode, resolveEffectiveCalendarHeightMode, shouldHideCalendarTimeGrid, loadedCalendarRange, type CalendarHeightMode, type LoadedCalendarRange } from "./calendarViewLayout";
 export { applyBasesSortIndexesToCalendarEvents, filterAllDayEventsForCalendarView, getTaskNotesCalendarEventOrder, hasBasesCalendarSortConfig, isTimeGridCalendarView, normalizeCalendarHeightMode, resolveEffectiveCalendarHeightMode, shouldFilterAllDayEventsForCalendarView, shouldHideCalendarTimeGrid, TASKNOTES_CALENDAR_SORT_INDEX, type CalendarHeightMode } from "./calendarViewLayout";
 
 function sameRange(a: ViewInfo, b: ViewInfo): boolean {
@@ -179,10 +183,12 @@ export class CalendarView extends BasesViewBase {
 	private automaticViewChange = false;
 	private narrowWeek = false;
 	private refetchSeq = 0;
+	/** What the newest finished fetch loaded, for which calendar and fetch. */
+	private loadedRange: (LoadedCalendarRange & { calendar: unknown; seq: number }) | null = null;
 	private currentTasks: TaskInfo[] = [];
 	private identityTasks: TaskInfo[] = [];
 	private nonTaskEvents: CalendarEventInput[] = [];
-	private readonly calendarTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+	private calendarTimezone = getVaultTimeZone();
 	private readonly taskProjection = new CalendarTaskProjection({
 		timezone: this.calendarTimezone, now: new Date().toISOString(),
 	}, (task, error) => tasknotesLogger.warn("Invalid calendar task", {
@@ -242,6 +248,7 @@ export class CalendarView extends BasesViewBase {
 		listDayCount: number;
 		showAgendaStrip: boolean;
 		showMonthDayPanel: boolean;
+		hideTopLevelSubtasks: boolean;
 		slotMinTime: string;
 		slotMaxTime: string;
 		slotDuration: string;
@@ -314,6 +321,7 @@ export class CalendarView extends BasesViewBase {
 			listDayCount: 7,
 			showAgendaStrip: true,
 			showMonthDayPanel: false,
+			hideTopLevelSubtasks: false,
 			slotMinTime: this.validateTimeValue(calendarSettings.slotMinTime, "00:00:00"),
 			slotMaxTime: this.validateTimeValue(
 				calendarSettings.slotMaxTime,
@@ -371,7 +379,7 @@ export class CalendarView extends BasesViewBase {
 				root: this.rootElement,
 				calendar: () => this.calendar,
 				create: (date) => { void this.createFileForView(undefined, (frontmatter) => {
-					frontmatter[this.plugin.fieldMapper.toUserField("scheduled")] = format(date, "yyyy-MM-dd");
+					frontmatter[this.plugin.fieldMapper.toUserField("scheduled")] = vaultDay(date);
 				}); },
 				search: () => {
 					this.enableSearch = true;
@@ -401,6 +409,12 @@ export class CalendarView extends BasesViewBase {
 				void this.refetchEvents();
 			}
 		}));
+		const { internalPlugins, plugins } = this.plugin.app as unknown as {
+			internalPlugins?: Events;
+			plugins?: Events;
+		};
+		if (internalPlugins) this.registerEvent(internalPlugins.on("change", () => this.syncDateLinks()));
+		if (plugins) this.registerEvent(plugins.on("changed", () => this.syncDateLinks()));
 		if (this.rootElement) {
 			this.register(installCalendarTooltipGuard(this.rootElement));
 			this.register(installCalendarSwipe(this.rootElement, direction => {
@@ -600,9 +614,16 @@ export class CalendarView extends BasesViewBase {
 		const calendar = this.calendar;
 		if (!calendar) return;
 
+		if (this.calendarTimezone !== undefined && this.calendarTimezone !== getVaultTimeZone()) {
+			this.calendarTimezone = getVaultTimeZone();
+			this._configChangedNeedsRecreate = true;
+			this.renderPreservingEphemeralState();
+			return;
+		}
+
 		const rangeBefore = this.visibleView;
 		const hasConfiguredDate = this.viewOptions.initialDate || this.viewOptions.initialDateProperty;
-		if (!hasConfiguredDate && calendar.getDate().toDateString() === previousDay) {
+		if (!hasConfiguredDate && (getConfiguredVaultTimeZone() ? vaultDay(calendar.getDate()) : calendar.getDate().toDateString()) === previousDay) {
 			const scroll = calendar.getScroll();
 			calendar.gotoDate(new Date());
 			calendar.setScroll(scroll);
@@ -628,7 +649,7 @@ export class CalendarView extends BasesViewBase {
 	 * Used to detect user-initiated config changes.
 	 */
 	private getConfigSnapshot(): string {
-		return JSON.stringify([this.plugin.settings.dateDisplayFormat, buildCalendarConfigSnapshot({
+		return JSON.stringify([this.calendarTimezone, this.plugin.settings.dateDisplayFormat, this.resolveFirstDay(), buildCalendarConfigSnapshot({
 			config: this.config,
 			icsCalendarIds:
 				this.plugin.icsSubscriptionService?.getSubscriptions().map((sub) => sub.id) ?? [],
@@ -791,6 +812,10 @@ export class CalendarView extends BasesViewBase {
 
 	private getConfigOption<T>(key: string, fallback: T): T {
 		return getCalendarConfigValueFromSnapshot(this.config, key, fallback);
+	}
+
+	private resolveFirstDay(): number {
+		return Number(this.getConfigOption("firstDay", this.plugin.settings.calendarViewSettings.firstDay));
 	}
 
 	/** Keeps a slot height inside the range the calendar and the settings UI support. */
@@ -959,6 +984,7 @@ export class CalendarView extends BasesViewBase {
 			);
 			this.viewOptions.showAgendaStrip = this.getConfigOption("showAgendaStrip", true);
 			this.viewOptions.showMonthDayPanel = this.getConfigOption("showMonthDayPanel", false);
+			this.viewOptions.hideTopLevelSubtasks = this.getConfigOption<unknown>("hideTopLevelSubtasks", false) === true;
 
 			// Validate time values to prevent crashes from invalid input
 			this.viewOptions.slotMinTime = this.validateTimeValue(
@@ -991,9 +1017,7 @@ export class CalendarView extends BasesViewBase {
 				this.viewOptions.scrollTime
 			);
 
-			this.viewOptions.firstDay = Number(
-				this.getConfigOption("firstDay", this.viewOptions.firstDay)
-			);
+			this.viewOptions.firstDay = this.resolveFirstDay();
 			this.viewOptions.weekNumbers = this.getConfigOption(
 				"weekNumbers",
 				this.viewOptions.weekNumbers
@@ -1137,11 +1161,21 @@ export class CalendarView extends BasesViewBase {
 					);
 					this.automaticViewChange = true;
 					try {
-						this.calendar.setOptions(this.buildCalendarOptions());
+						const options = this.buildCalendarOptions();
+						const firstDayChanged = this.calendar.getOptions().firstDay !== options.firstDay;
+						this.calendar.setOptions(options);
+						const strip = this.calendar.strip;
+						if (firstDayChanged && strip && !strip.expanded) {
+							// The engine keeps the collapsed strip's start date when options
+							// change. Recompute it from the focused day without moving the list.
+							strip.setExpanded(true);
+							strip.setExpanded(false);
+						}
 						applyCalendarDateDisplay(this.calendar, this.plugin.settings.dateDisplayFormat);
 					} finally {
 						this.automaticViewChange = false;
 					}
+					this.syncMainCalendarItems();
 					this.syncSelectionModeAfterCalendarRender();
 					this.destroyDayPanel();
 					this.syncDayPanel();
@@ -1183,6 +1217,7 @@ export class CalendarView extends BasesViewBase {
 			if (!this.calendar) {
 				await this.initializeCalendar(filteredTasks);
 			} else {
+				this.syncDateLinks();
 				if (this._navigateToInitialDate) {
 					this._navigateToInitialDate = false;
 					const initialDate = this.determineInitialDate(filteredTasks);
@@ -1213,13 +1248,40 @@ export class CalendarView extends BasesViewBase {
 	}
 
 	private calendarItems: CalendarEventItem[] = [];
+	/** Items last handed to the main calendar: list views may get fewer (hidden subtasks). */
+	private mainCalendarItems: CalendarEventItem[] = [];
+	private listItemsCache: { source: CalendarEventItem[]; items: CalendarEventItem[] } | null = null;
+
+	/** Items for list rows (agenda, month day panel), without subtasks shown under their parent that day. */
+	private getListItems(): CalendarEventItem[] {
+		if (!this.viewOptions.hideTopLevelSubtasks) return this.calendarItems;
+		if (this.listItemsCache?.source !== this.calendarItems) {
+			this.listItemsCache = {
+				source: this.calendarItems,
+				items: filterListTopLevelSubtasks(this.calendarItems, (linkPath, sourcePath) =>
+					this.plugin.app.metadataCache.getFirstLinkpathDest(linkPath, sourcePath)),
+			};
+		}
+		return this.listItemsCache.items;
+	}
+
+	private getMainCalendarItems(viewType: string | undefined = this.calendar?.getView().type): CalendarEventItem[] {
+		return viewType === "list" ? this.getListItems() : this.calendarItems;
+	}
+
+	private syncMainCalendarItems(viewType?: string): void {
+		const items = this.getMainCalendarItems(viewType);
+		if (items === this.mainCalendarItems) return;
+		this.mainCalendarItems = items;
+		this.calendar?.setItems(items);
+	}
 	private batchMoveInProgress = false;
 	private batchPreview: CalendarBatchPreview | null = null;
 
 	private getBatchCalendarItems(): CalendarEventItem[] {
 		const view = this.calendar?.getView();
 		const timeGrid = view && isTimeGridCalendarView(viewToBases(view.type) ?? view.type);
-		return (this.calendarItems ?? []).filter(item => !timeGrid ||
+		return this.getMainCalendarItems(view?.type).filter(item => !timeGrid ||
 			(item.allDay ? this.viewOptions.showAllDaySlot : this.viewOptions.showTimeGrid));
 	}
 
@@ -1271,8 +1333,9 @@ export class CalendarView extends BasesViewBase {
 	private setCalendarItems(items: CalendarEventItem[]): void {
 		this.batchPreview?.clear(false);
 		this.calendarItems = items.map(item => item.data?.eventType === "due" ? { ...item, timeDisplay: "start" } : item);
-		this.calendar?.setItems(this.calendarItems);
-		this.dayPanel?.setItems(this.calendarItems);
+		this.mainCalendarItems = this.getMainCalendarItems();
+		this.calendar?.setItems(this.mainCalendarItems);
+		this.dayPanel?.setItems(this.getListItems());
 		this.updateSelectionModeUI(Boolean(this.plugin.taskSelectionService?.isSelectionModeActive()));
 		this.updateSelectionVisuals();
 	}
@@ -1329,11 +1392,12 @@ export class CalendarView extends BasesViewBase {
 				const locale = options.locale || this.plugin.settings.uiLanguage || navigator.language || "en";
 				const heading = createElementInDocument(this.containerEl.ownerDocument, "span");
 				heading.className = "tn-calendar-day-heading";
-				heading.setAttribute("aria-label", new Intl.DateTimeFormat(locale, { dateStyle: "full" }).format(arg.date));
-				heading.createSpan({ cls: "tn-calendar-day-number", text: new Intl.DateTimeFormat(locale, { day: "numeric" }).format(arg.date) });
+				heading.dataset.tncNoDrag = "";
+				heading.setAttribute("aria-label", new Intl.DateTimeFormat(locale, { dateStyle: "full", timeZone: this.calendarTimezone }).format(arg.date));
+				heading.createSpan({ cls: "tn-calendar-day-number", text: new Intl.DateTimeFormat(locale, { day: "numeric", timeZone: this.calendarTimezone }).format(arg.date) });
 				const label = heading.createSpan({ cls: "tn-calendar-day-label" });
-				label.createSpan({ cls: "tn-calendar-day-weekday", text: new Intl.DateTimeFormat(locale, { weekday: "long" }).format(arg.date) });
-				label.createSpan({ cls: "tn-calendar-day-month", text: new Intl.DateTimeFormat(locale, { month: "short", year: "numeric" }).format(arg.date) });
+				label.createSpan({ cls: "tn-calendar-day-weekday", text: new Intl.DateTimeFormat(locale, { weekday: "long", timeZone: this.calendarTimezone }).format(arg.date) });
+				label.createSpan({ cls: "tn-calendar-day-month", text: new Intl.DateTimeFormat(locale, { month: "short", year: "numeric", timeZone: this.calendarTimezone }).format(arg.date) });
 				return heading;
 			},
 			view: this.narrowWeek ? "days" : layout.view,
@@ -1341,8 +1405,9 @@ export class CalendarView extends BasesViewBase {
 			timeZone: this.calendarTimezone,
 			locale: options.locale || this.plugin.settings.uiLanguage || navigator.language || "en",
 			editable: true,
+			resizableFromStart: true,
 			selectable: true,
-			navLinks: true,
+			navLinks: this.dateLinksEnabled(layout.view),
 			longPressDelay: Platform.isMobile ? 350 : 500,
 			eventOrder: getTaskNotesCalendarEventOrder(this.dataAdapter.getSortConfig()),
 			toolbar: {
@@ -1448,6 +1513,10 @@ export class CalendarView extends BasesViewBase {
 					this.plugin.taskSelectionService?.exitSelectionMode();
 				}
 				this.visibleView = view;
+				// Back in days that are already loaded (scrolling an agenda moves its week strip):
+				// the calendar still has their items, so there is nothing to fetch or redraw (#2716).
+				const loaded = this.loadedRange;
+				if (loaded && loaded.calendar === this.calendar && loaded.seq === this.refetchSeq && calendarRangeIsLoaded(loaded, view)) return;
 				void this.refetchEvents();
 			},
 			onViewChange: (view) => this.handleViewChange(view),
@@ -1501,6 +1570,8 @@ export class CalendarView extends BasesViewBase {
 		}
 		if (view.type !== "days") this.narrowWeek = false;
 		this.batchPreview?.clear();
+		this.syncDateLinks();
+		this.syncMainCalendarItems(view.type);
 		this.syncSelectionModeAfterCalendarRender();
 		const viewType = this.narrowWeek ? "timeGridWeek" : viewToBases(view.type);
 		if (!this.automaticViewChange && viewType && viewType !== this.viewOptions.calendarView) {
@@ -1543,11 +1614,14 @@ export class CalendarView extends BasesViewBase {
 
 	private syncMonthChipControls(): void {
 		if (!this.calendar || this.viewOptions.showMonthDayPanel) return;
+		const { navLinks } = this.calendar.getOptions();
 		for (const cell of this.calendarEl?.querySelectorAll<HTMLElement>(".tnc-dg--chips .tnc-dg-day") ?? []) {
 			const day = parseDay(cell.dataset.date ?? "");
 			if (day === null) continue;
 			const number = cell.querySelector<HTMLElement>(".tnc-dg-top > span.tnc-dg-num");
-			if (number) number.replaceWith(this.calendar.navLink(day, number.textContent ?? "", "tnc-dg-num"));
+			if (number && navLinks) {
+				number.replaceWith(this.calendar.navLink(day, number.textContent ?? "", "tnc-dg-num"));
+			}
 			const more = cell.querySelector<HTMLElement>(".tnc-dg-dots-more");
 			if (more) {
 				more.parentElement?.removeAttribute("aria-hidden");
@@ -1568,9 +1642,9 @@ export class CalendarView extends BasesViewBase {
 			return;
 		}
 		if (!this.calendarEl || !this.calendar) return;
-		const month = format(this.calendar.getDate(), "yyyy-MM");
+		const month = format(vaultDate(this.calendar.getDate()), "yyyy-MM");
 		if (!this.selectedMonthDay?.startsWith(month)) {
-			const today = format(new Date(), "yyyy-MM-dd");
+			const today = vaultDay();
 			this.selectedMonthDay = today.startsWith(month) ? today : `${month}-01`;
 		}
 		for (const cell of this.calendarEl.querySelectorAll<HTMLElement>(".tnc-dg-day[data-date]")) {
@@ -1584,10 +1658,10 @@ export class CalendarView extends BasesViewBase {
 			this.destroyDayPanel();
 		}
 		if (this.dayPanel) {
-			if (format(this.dayPanel.getDate(), "yyyy-MM-dd") !== this.selectedMonthDay) {
+			if (vaultDay(this.dayPanel.getDate()) !== this.selectedMonthDay) {
 				this.dayPanel.gotoDate(this.selectedMonthDay);
 			}
-			this.dayPanel.setItems(this.calendarItems);
+			this.dayPanel.setItems(this.getListItems());
 			this.updateDayPanelCount();
 			this.dayPanel.updateSize();
 			return;
@@ -1596,13 +1670,14 @@ export class CalendarView extends BasesViewBase {
 		this.dayPanel = new Calendar<CalendarEventProps>(this.dayPanelEl, {
 			...this.buildCalendarOptions(),
 			view: "list", date: this.selectedMonthDay, listDayCount: 1,
+			navLinks: this.dateLinksEnabled("list"),
 			listAgenda: false, toolbar: false, height: "auto",
 			listItemContent: arg => this.renderListItem(arg, true),
 			onRangeChange: undefined, onViewChange: undefined,
 			onNavLink: arg => this.openDailyNoteFromDateLink(arg.date),
 			listEmptyContent: undefined,
 		});
-		this.dayPanel.setItems(this.calendarItems);
+		this.dayPanel.setItems(this.getListItems());
 		this.updateDayPanelCount();
 		const add = this.dayPanelEl.createEl("button", {
 			cls: "tn-calendar-day-panel-add",
@@ -1619,10 +1694,9 @@ export class CalendarView extends BasesViewBase {
 
 	private updateDayPanelCount(): void {
 		if (!this.dayPanelEl || !this.selectedMonthDay) return;
-		const start = new Date(`${this.selectedMonthDay}T00:00:00`);
-		const end = new Date(start);
-		end.setDate(end.getDate() + 1);
-		const paths = new Set(this.calendarItems.filter(item => {
+		const start = parseVaultISO(this.selectedMonthDay);
+		const end = createVaultDate(start.getFullYear(), start.getMonth(), start.getDate() + 1);
+		const paths = new Set(this.getListItems().filter(item => {
 			const event = eventApiFromItem(item);
 			return event.start && event.start < end && (event.end ? event.end > start : event.start >= start);
 		}).map(item => item.data?.taskInfo?.path || item.id));
@@ -1656,7 +1730,33 @@ export class CalendarView extends BasesViewBase {
 		});
 	}
 
+	private dateLinksEnabled(view: CalendarOptions<CalendarEventProps>["view"] | undefined): boolean {
+		return view === "year" || (view === "month" && this.viewOptions.showMonthDayPanel) ||
+			Boolean(appHasDailyNotesPluginLoaded());
+	}
+
+	private syncDateLinks(): void {
+		let changed = false;
+		for (const calendar of [this.calendar, this.dayPanel]) {
+			if (!calendar) continue;
+			const { view, navLinks } = calendar.getOptions();
+			const enabled = this.dateLinksEnabled(view);
+			if (enabled === navLinks) continue;
+			calendar.setOptions({ navLinks: enabled });
+			calendar.rerender();
+			changed = true;
+		}
+		if (changed) {
+			this.syncDayPanel();
+			this.syncSelectionModeAfterCalendarRender();
+		}
+	}
+
 	private openDailyNoteFromDateLink(date: Date): void {
+		if (!appHasDailyNotesPluginLoaded()) {
+			this.syncDateLinks();
+			return;
+		}
 		void handleDateTitleClick(date, this.plugin, {
 			createIfMissing: this.viewOptions.createDailyNotesFromDateLinks,
 		});
@@ -1865,6 +1965,7 @@ export class CalendarView extends BasesViewBase {
 			const events = await this.buildAllEvents(view);
 			if (seq !== this.refetchSeq || this.calendar !== calendar) return;
 			this.setCalendarItems(toCalendarItems(events));
+			this.loadedRange = { ...loadedCalendarRange(view), calendar, seq };
 		} catch (error) {
 			tasknotesLogger.error("[TaskNotes][CalendarView] Error fetching events:", {
 				category: "provider",
@@ -2331,6 +2432,11 @@ export class CalendarView extends BasesViewBase {
 	}
 
 	private handleEventDidMount(arg: ItemArg<CalendarEventProps>): void {
+		// Opt in only for timed items whose TaskNotes write path can save a new start.
+		const props = arg.item.data;
+		if (arg.variant !== "timeline" && (arg.variant !== "timed" || (!props?.modelEntry && props?.eventType !== "timeblock"))) {
+			arg.el.querySelector(":scope > .tnc-resize-start")?.remove();
+		}
 		this.keyboard?.mount(arg);
 		this.updateSelectionModeUI(Boolean(this.plugin.taskSelectionService?.isSelectionModeActive()));
 		decorateCalendarEvent({ plugin: this.plugin, rootElement: this.rootElement, timeFormat: this.viewOptions.timeFormat === "12" ? "12" : "24" }, arg);
@@ -2392,11 +2498,13 @@ export class CalendarView extends BasesViewBase {
 			const stamp = entry.createDiv({ cls: "tn-calendar-list-stamp" });
 			const metadata = card.querySelector<HTMLElement>(".task-card__metadata");
 			stamp.dataset.eventType = arg.item.data?.eventType ?? "";
-			if (arg.item.data?.eventType === "scheduled" && arg.timeText) {
+			const eventType = arg.item.data?.eventType;
+			if (eventType === "scheduled") {
 				const marker = stamp.createSpan({ cls: "tn-calendar-list-scheduled" });
 				marker.setAttribute("aria-hidden", "true");
 				setIcon(marker, "calendar");
-				stamp.setAttribute("aria-label", `${this.plugin.i18n.translate(messageForKey("ui.taskCard.labels.scheduled"))}: ${arg.timeText}`);
+				const scheduled = this.plugin.i18n.translate(messageForKey("ui.taskCard.labels.scheduled"));
+				stamp.setAttribute("aria-label", arg.timeText ? `${scheduled}: ${arg.timeText}` : scheduled);
 			}
 			if (arg.item.data?.eventType === "due") {
 				const deadline = this.plugin.i18n.translate(msg({ message: "Deadline", context: "calendar event marker" }));
@@ -2411,12 +2519,18 @@ export class CalendarView extends BasesViewBase {
 					const duration = (new Date(arg.item.end).getTime() - new Date(arg.item.start).getTime()) / 60000;
 					tracked.createSpan({ text: uiText(msg({ message: "{value1} tracked", context: "ui/taskCardProperties: totalTrackedTime display" }), { value1: this.plugin.formatTime(duration) }) });
 					metadata.hidden = false;
+					metadata.style.removeProperty("display");
 					card.classList.remove("task-card--metadata-empty");
 				}
 			}
 			if (arg.timeText) {
 				const time = stamp.createSpan({ cls: "tn-calendar-list-time" });
 				time.textContent = arg.timeText;
+			}
+			// The card leaves out the date this row stands for (#2612), so the stamp edits it instead.
+			// Recurring tasks keep the occurrence date on the card.
+			if (!task.recurrence && (eventType === "scheduled" || eventType === "due")) {
+				attachDateClickHandler(stamp, task, this.plugin, eventType);
 			}
 			const priority = card.querySelector<HTMLElement>(".task-card__priority-dot");
 			const badges = card.querySelector<HTMLElement>(".task-card__badges");
@@ -2426,6 +2540,7 @@ export class CalendarView extends BasesViewBase {
 				if (badges) metadata.append(badges);
 				if (priority || badges?.childElementCount || stamp.childElementCount) {
 					metadata.hidden = false;
+					metadata.style.removeProperty("display");
 					card.classList.remove("task-card--metadata-empty");
 				}
 			}
@@ -2549,7 +2664,7 @@ export class CalendarView extends BasesViewBase {
 			getVisibleTaskPaths: () => [],
 			isPathVisible: () => false,
 			getAnchor: () => this.hoveredGridTaskElement,
-			getCurrentTargetDate: () => createUTCDateFromLocalCalendarDate(new Date()),
+			getCurrentTargetDate: () => createUTCDateFromLocalCalendarDate(vaultDate()),
 			restoreFocus: () => false,
 			rootElement: this.rootElement,
 			showBatchContextMenu: () => {
@@ -2586,7 +2701,7 @@ export class CalendarView extends BasesViewBase {
 					taskSelectionService: this.plugin.taskSelectionService,
 					getVisibleTaskPaths: () => visiblePaths,
 					isPathVisible: (path) => visiblePathSet.has(path),
-					getCurrentTargetDate: () => createUTCDateFromLocalCalendarDate(new Date()),
+					getCurrentTargetDate: () => createUTCDateFromLocalCalendarDate(vaultDate()),
 					rootElement: this.rootElement,
 					showBatchContextMenu: (event) => this.showBatchContextMenu(event),
 					createFileForView: () => this.createFileForView(),

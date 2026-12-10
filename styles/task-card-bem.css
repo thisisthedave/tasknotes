@@ -224,6 +224,23 @@ body .tasknotes-plugin .task-card .task-card__metadata.task-card__metadata--wrap
     white-space: nowrap;
 }
 
+/* Let the values move below the dates when they need more than the remaining space. */
+body .tasknotes-plugin .kanban-view__card-wrapper .task-card .task-card__metadata--wrap > .task-card__metadata-values {
+    flex-basis: auto;
+}
+
+.tasknotes-plugin .kanban-view__card-wrapper .task-card__metadata--wrap .task-card__progress {
+    min-width: 0;
+}
+
+.tasknotes-plugin .kanban-view__card-wrapper .task-card__metadata--wrap .task-card__progress-bar {
+    flex-shrink: 1;
+}
+
+.tasknotes-plugin .kanban-view__card-wrapper .task-card__metadata--wrap .task-card__progress-label {
+    white-space: nowrap;
+}
+
 .tasknotes-plugin .kanban-view__card-wrapper .task-card__metadata > .task-card__date-slot {
     overflow: visible;
     flex: none;
@@ -1113,8 +1130,8 @@ body:not(.is-mobile) .tasknotes-plugin .task-card__metadata-date:hover {
     background: var(--tn-hover);
 }
 
-/* Overdue and due-today dates keep their colour on hover. */
-body:not(.is-mobile) .tasknotes-plugin .task-card__metadata-date:not(.task-card__metadata-date--overdue, .task-card__metadata-date--today.task-card__metadata-date--due):hover {
+/* Date warnings and past scheduled dates keep their colour on hover. */
+body:not(.is-mobile) .tasknotes-plugin .task-card__metadata-date:not(.task-card__metadata-date--overdue, .task-card__metadata-date--past, .task-card__metadata-date--today.task-card__metadata-date--due):hover {
     color: var(--tn-text-normal);
 }
 }
@@ -1132,8 +1149,13 @@ body:not(.is-mobile) .tasknotes-plugin .task-card__metadata-date:not(.task-card_
     color: var(--tn-danger-text);
 }
 
+.tasknotes-plugin .task-card__metadata-date--past {
+    color: var(--tn-info-text);
+}
+
 .tasknotes-plugin .task-card__metadata-date--today.task-card__metadata-date--due .task-card__date-icon,
-.tasknotes-plugin .task-card__metadata-date--overdue .task-card__date-icon {
+.tasknotes-plugin .task-card__metadata-date--overdue .task-card__date-icon,
+.tasknotes-plugin .task-card__metadata-date--past .task-card__date-icon {
     color: inherit;
 }
 
@@ -1541,11 +1563,14 @@ body .tasknotes-plugin .task-card.task-card--chevron-left:not(.task-card--layout
     min-height: 0;
 }
 
-/* The drag handle shares that gutter, so it drops below the chevron. */
+/* Reorderable list rows with left chevrons reserve room for both controls side by side so the
+   drag handle stays clear of the chevron even on compact and one-line rows. */
+body:not(.is-mobile) .tn-tasknotesTaskList .task-card--reorderable.task-card--chevron-left:not(.task-card--layout-inline) {
+    padding-left: calc(var(--tn-space-2) + var(--tn-space-5) + var(--tn-control-sm));
+}
+
 body:not(.is-mobile) .tn-tasknotesTaskList .task-card--reorderable.task-card--chevron-left:not(.task-card--layout-inline) > .task-card__main-row > .task-card__drag-handle {
-    top: auto;
-    bottom: 0;
-    transform: none;
+    left: calc(var(--tn-space-half) - var(--tn-space-2) - var(--tn-space-5) - var(--tn-control-sm));
 }
 
 body .tasknotes-plugin .task-card:not(.task-card--layout-inline) .task-card__context-menu {
@@ -1588,6 +1613,8 @@ body .tasknotes-plugin .task-card:not(.task-card--layout-inline) .task-card__dat
 
 body .tasknotes-plugin .task-card:not(.task-card--layout-inline) .task-card__metadata-date {
     flex-direction: row;
+    /* Keep the date icon beside its text; a long relative date wraps within the text instead. */
+    flex-wrap: nowrap;
     gap: var(--tn-space-1);
     padding: 0;
     max-width: 100%;

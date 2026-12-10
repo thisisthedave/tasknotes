@@ -1,3 +1,4 @@
+import { parseVaultISO, vaultDate } from "../utils/vaultTime";
 import { displayError, uiText } from "../i18n/runtime";
 import { uiDuration } from "../i18n/formatters";
 import { configLabel } from "../i18n/configLabels";
@@ -23,6 +24,7 @@ import {
 	updateTimeblockInDailyNote,
 	copyTimeblockToDailyNote,
 	extractTimeblocksFromNote,
+	getTimeblockEndDateTime,
 } from "../utils/helpers";
 import { Notice, TFile } from "obsidian";
 import {
@@ -447,8 +449,8 @@ function normalizeExternalTimedEventRange(
 		return { start, end };
 	}
 
-	const startDate = new Date(start);
-	const endDate = new Date(end);
+	const startDate = parseVaultISO(start);
+	const endDate = parseVaultISO(end);
 
 	if (
 		Number.isNaN(startDate.getTime()) ||
@@ -482,19 +484,17 @@ function formatExternalTimedEventEnd(date: Date, originalEnd: string): string {
 		return `${datePart}T${timePart}${sign}${hours}:${minutes}`;
 	}
 
-	return format(date, "yyyy-MM-dd'T'HH:mm:ss.SSS");
+	return format(vaultDate(date), "yyyy-MM-dd'T'HH:mm:ss.SSS");
 }
 
-/**
- * Get recurring time from task recurrence rule
- */
+/** Builds a calendar event from a timeblock stored in a daily note. */
 export function createTimeblockEvent(
 	timeblock: TimeBlock,
 	date: string,
 	defaultColor = "#6366f1"
 ): CalendarEvent {
 	const startDateTime = `${date}T${timeblock.startTime}:00`;
-	const endDateTime = `${date}T${timeblock.endTime}:00`;
+	const endDateTime = getTimeblockEndDateTime(timeblock, date);
 
 	const backgroundColor = normalizeThemeColor(timeblock.color || defaultColor, "#6366f1");
 	const borderColor = backgroundColor;
@@ -574,7 +574,7 @@ export async function generateTimeblockEvents(
 			currentUTC.setUTCDate(currentUTC.getUTCDate() + 1)
 		) {
 			const dateString = formatDateForStorage(currentUTC);
-			const currentDate = new Date(`${dateString}T12:00:00`);
+			const currentDate = parseVaultISO(`${dateString}T12:00:00`);
 			const dailyNote = getDailyNote(getWindowMoment(currentDate), allDailyNotes);
 
 			if (dailyNote) {
@@ -818,6 +818,14 @@ export async function handleTimeblockResize(
 		// Calculate new times
 		const newStartTime = format(start, "HH:mm");
 		const newEndTime = format(end, "HH:mm");
+		// The note stores wall-clock times on its date, plus the following midnight.
+		const updated = { ...timeblock, startTime: newStartTime, endTime: newEndTime };
+		if (format(start, "yyyy-MM-dd") !== originalDate ||
+			getTimeblockEndDateTime(updated, originalDate).slice(0, 16) !== format(end, "yyyy-MM-dd'T'HH:mm")) {
+			resizeInfo.revert();
+			return false;
+		}
+
 
 		// Update timeblock in daily note (same date, just time change)
 		await updateTimeblockInDailyNote(
@@ -830,7 +838,7 @@ export async function handleTimeblockResize(
 			collectFileUndo(plugin, receipts)
 		);
 		if (resizeInfo.event.extendedProps) {
-			resizeInfo.event.extendedProps.timeblock = { ...timeblock, startTime: newStartTime, endTime: newEndTime };
+			resizeInfo.event.extendedProps.timeblock = updated;
 		}
 
 		showTaskUndo([createFileUndo(plugin, receipts)], false, 1, plugin.app.vault, calendarResizeFeedback(timeblock.title, start, end));
